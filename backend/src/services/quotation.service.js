@@ -51,7 +51,7 @@ function guard(error, message) {
 function isExpired(quotation) {
   if (!quotation?.valid_until) return false;
   if (["approved", "declined", "superseded"].includes(quotation.status)) return false;
-  return new Date(quotation.valid_until).getTime() < Date.now();
+  return new Date(quotation.valid_until).getTime() <= Date.now();
 }
 
 function effectiveStatus(quotation) {
@@ -61,12 +61,45 @@ function effectiveStatus(quotation) {
 /** Adds the derived fields every caller needs, so none of them recompute it. */
 function decorate(quotation) {
   if (!quotation) return quotation;
+  const status = effectiveStatus(quotation);
   return {
     ...quotation,
-    effective_status: effectiveStatus(quotation),
-    is_expired: isExpired(quotation),
-    is_locked: quotation.status === "approved" || quotation.status === "superseded",
+    effective_status: status,
+    is_expired: status === "expired",
+    is_locked: !EDITABLE_STATUSES.includes(status),
   };
+}
+
+function requireEditable(quotation) {
+  if (!quotation.is_locked) return;
+  throw new AppError(
+    quotation.is_expired
+      ? "This quotation has expired. Create a revision to change it."
+      : "This quotation is locked. Create a revision to change it.",
+    409,
+    { code: "quotation_locked" },
+  );
+}
+
+// Recheck the deadline at write time, including when the editor was opened
+// while the quotation was still valid. A concurrent decision also wins.
+async function saveEditable(quotation, changes, message) {
+  let query = requireSupabase().from("quotations").update(changes)
+    .eq("id", quotation.id)
+    .eq("expert_id", quotation.expert_id)
+    .eq("status", quotation.status)
+    .eq("updated_at", quotation.updated_at);
+  if (quotation.valid_until && quotation.status !== "declined") {
+    query = query.gt("valid_until", "now");
+  }
+  const { data, error } = await query.select("*").maybeSingle();
+  if (error) guard(error, message);
+  if (!data) {
+    throw new AppError("This quotation has changed or expired. Refresh your quotations.", 409, {
+      code: "quotation_locked",
+    });
+  }
+  return data;
 }
 
 /** Normalises line items and recomputes every money field from inputs alone. */
@@ -294,20 +327,8 @@ async function createQuotation(expertId, payload) {
 }
 
 async function updateQuotation(expertId, quotationId, payload) {
-  const supabase = requireSupabase();
   const existing = await getQuotation(expertId, quotationId);
-
-  // The locking rule. Once a customer has agreed a price, changing it behind
-  // their approval is not an edit -- it is a different quotation.
-  if (!EDITABLE_STATUSES.includes(existing.status)) {
-    throw new AppError(
-      existing.status === "approved"
-        ? "This quotation has been approved and can no longer be changed. Create a revised quotation instead."
-        : "This quotation can no longer be changed.",
-      409,
-      { code: "quotation_locked" },
-    );
-  }
+  requireEditable(existing);
 
   const provider = await loadProvider(expertId);
   if (Number(payload.taxRatePercent) > 0 && !provider.vat_registered) {
@@ -318,18 +339,9 @@ async function updateQuotation(expertId, quotationId, payload) {
     );
   }
 
-  const { data, error } = await supabase
-    .from("quotations")
-    .update({ ...toRow(payload), updated_at: new Date().toISOString() })
-    .eq("id", quotationId)
-    .eq("expert_id", expertId)
-    .select("*")
-    .maybeSingle();
-
-  if (error) guard(error, "Could not save that quotation.");
-  if (!data) {
-    throw new AppError("That quotation could not be found.", 404, { code: "quotation_not_found" });
-  }
+  const data = await saveEditable(existing, {
+    ...toRow(payload), updated_at: new Date().toISOString(),
+  }, "Could not save that quotation.");
 
   // Editing a quotation the customer has already been sent invalidates the
   // link they are holding: it would otherwise show them the old figures while
@@ -352,11 +364,7 @@ async function sendQuotation(expertId, quotationId) {
   const supabase = requireSupabase();
   const quotation = await getQuotation(expertId, quotationId);
 
-  if (quotation.status === "approved") {
-    throw new AppError("This quotation has already been approved.", 409, {
-      code: "quotation_locked",
-    });
-  }
+  requireEditable(quotation);
 
   const provider = await loadProvider(expertId);
   const identity = buildIdentitySnapshot(provider);
@@ -377,25 +385,15 @@ async function sendQuotation(expertId, quotationId) {
   // different figures from last time.
   const nextVersion = quotation.sent_at ? Number(quotation.version) + 1 : Number(quotation.version);
 
-  const { data, error } = await supabase
-    .from("quotations")
-    .update({
-      status: "sent",
-      sent_at: new Date().toISOString(),
-      valid_until: validUntil,
-      business_identity: identity,
-      version: nextVersion,
-      // A re-send opens a fresh validity window, so the expiry reminder for
-      // the previous one must not suppress the next.
-      expiry_reminder_sent_at: null,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", quotationId)
-    .eq("expert_id", expertId)
-    .select("*")
-    .single();
-
-  if (error) guard(error, "Could not send that quotation.");
+  const data = await saveEditable(quotation, {
+    status: "sent",
+    sent_at: new Date().toISOString(),
+    valid_until: validUntil,
+    business_identity: identity,
+    version: nextVersion,
+    expiry_reminder_sent_at: null,
+    updated_at: new Date().toISOString(),
+  }, "Could not send that quotation.");
 
   // Immutable record of exactly what was sent.
   const { error: versionError } = await supabase.from("quotation_versions").insert({
@@ -447,7 +445,7 @@ async function extendValidity(expertId, quotationId, additionalDays) {
   const supabase = requireSupabase();
   const quotation = await getQuotation(expertId, quotationId);
 
-  if (quotation.status !== "sent") {
+  if (quotation.status !== "sent" || !quotation.valid_until) {
     throw new AppError(
       "Only a quotation that has been sent and not yet answered can be extended.",
       409,
@@ -472,10 +470,48 @@ async function extendValidity(expertId, quotationId, additionalDays) {
     })
     .eq("id", quotationId)
     .eq("expert_id", expertId)
+    .eq("status", "sent")
+    .eq("updated_at", quotation.updated_at)
     .select("*")
-    .single();
+    .maybeSingle();
 
   if (error) guard(error, "Could not extend that quotation.");
+  if (!data) {
+    throw new AppError("This quotation has changed. Refresh your quotations.", 409, {
+      code: "quotation_not_extendable",
+    });
+  }
+
+  // Only the outstanding approval link follows the new date. An edit revokes
+  // the previous link, so unsent changes require a new issue or revision.
+  const link = await supabase.from("secure_links")
+    .update({ expires_at: validUntil })
+    .eq("expert_id", expertId)
+    .eq("subject_type", "quotation")
+    .eq("subject_id", quotationId)
+    .eq("purpose", "quotation_approval")
+    .eq("expires_at", quotation.valid_until)
+    .is("revoked_at", null)
+    .is("used_at", null)
+    .select("id");
+  if (link.error || !link.data?.length) {
+    // Restore the old deadline only if nobody else has since changed it.
+    const rollback = await supabase.from("quotations")
+      .update({
+        valid_until: quotation.valid_until,
+        expiry_reminder_sent_at: quotation.expiry_reminder_sent_at,
+        updated_at: quotation.updated_at,
+      })
+      .eq("id", quotationId)
+      .eq("expert_id", expertId)
+      .eq("updated_at", data.updated_at)
+      .eq("valid_until", validUntil);
+    if (rollback.error) guard(rollback.error, "Could not restore the quotation deadline.");
+    if (link.error) guard(link.error, "Could not extend the customer's approval link.");
+    throw new AppError("This quotation has no current approval link. Create a revision instead.", 409, {
+      code: "quotation_not_extendable",
+    });
+  }
   return decorate(data);
 }
 

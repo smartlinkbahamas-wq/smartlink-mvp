@@ -39,9 +39,7 @@ import type { DocumentLineItem, Quotation, QuotationInput } from "@/types";
  *   Subtotal -> Discount (%) -> Tax (%) -> Additional costs -> Total
  * The server recomputes all of it on save; these figures are a preview.
  *
- * An approved quotation is read-only. Editing one would change the price the
- * customer agreed to behind their approval, so the only route is a revision
- * with its own number.
+ * Changes to approved or expired quotations require a numbered revision.
  */
 
 const STATUS_STYLES: Record<string, string> = {
@@ -159,6 +157,26 @@ export default function QuotationsPage() {
       active = false;
     };
   }, [router]);
+
+  // Keep an open dashboard in sync when the next quotation expires.
+  useEffect(() => {
+    const deadlines = quotations
+      .filter((row) => !row.is_expired && row.valid_until && ["sent", "changes_requested"].includes(row.status))
+      .map((row) => Date.parse(row.valid_until!))
+      .filter(Number.isFinite);
+    if (!deadlines.length) return;
+    const delay = Math.max(0, Math.min(...deadlines) - Date.now());
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      setQuotations((rows) => rows.map((row) => {
+        if (!row.valid_until || !["sent", "changes_requested"].includes(row.status) || Date.parse(row.valid_until) > now) return row;
+        return { ...row, effective_status: "expired", is_expired: true, is_locked: true };
+      }));
+    }, Math.min(delay, 2_147_483_647));
+    return () => window.clearTimeout(timer);
+  }, [quotations]);
+
+  const draftExpired = draft.id && quotations.some((row) => row.id === draft.id && row.is_expired);
 
   const totals = useMemo(() => {
     const priced = draft.lineItems.filter((item) => !item.informational);
@@ -441,6 +459,7 @@ export default function QuotationsPage() {
           {quotations.map((quotation) => {
             const status = quotation.effective_status;
             const busy = busyId === quotation.id;
+            const editable = !quotation.is_locked && !quotation.is_expired;
 
             return (
               <li
@@ -486,7 +505,7 @@ export default function QuotationsPage() {
                 </div>
 
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-gray-100 pt-4 dark:border-gray-700">
-                  {!quotation.is_locked ? (
+                  {editable ? (
                     <button
                       type="button"
                       onClick={() => openEdit(quotation)}
@@ -497,7 +516,7 @@ export default function QuotationsPage() {
                     </button>
                   ) : null}
 
-                  {["draft", "sent", "changes_requested", "expired", "declined"].includes(status) ? (
+                  {editable ? (
                     <button
                       type="button"
                       onClick={() => handleSend(quotation)}
@@ -509,7 +528,7 @@ export default function QuotationsPage() {
                     </button>
                   ) : null}
 
-                  {status === "sent" ? (
+                  {quotation.status === "sent" ? (
                     <button
                       type="button"
                       onClick={() => handleExtend(quotation, 7)}
@@ -614,6 +633,11 @@ export default function QuotationsPage() {
               </button>
             </div>
 
+            {draftExpired ? (
+              <p role="alert" className="mb-4 text-sm text-amber-800 dark:text-amber-300">
+                This quotation has expired. Copy any changes you want to keep, then close the editor and create a revision.
+              </p>
+            ) : null}
             {formError ? (
               <div role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-900/20 dark:text-red-300">
                 {formError}
@@ -803,7 +827,7 @@ export default function QuotationsPage() {
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={saving || !draft.customerName.trim() || !draft.customerEmail.trim() || !draft.jobName.trim()}
+                disabled={saving || Boolean(draftExpired) || !draft.customerName.trim() || !draft.customerEmail.trim() || !draft.jobName.trim()}
                 className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}

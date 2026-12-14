@@ -14,6 +14,9 @@ const monitoring = require("./job-monitoring.service");
  */
 
 const BATCH_LIMIT = 100;
+// Reserved by the existing monitoring schema for the administrator's call
+// prompt. The earlier overdue alert has its own unique event per job.
+const CALL_PROMPT = "unverifiable_notice";
 
 function formatDate(value) {
   if (!value) return "the agreed date";
@@ -92,11 +95,11 @@ function decideNotices({ status, days, alreadySent = [], settings, awaitingCusto
   if (
     awaitingCustomer &&
     !hasConfirmation &&
-    !sent.has("admin_notified") &&
+    !sent.has(CALL_PROMPT) &&
     awaitingCustomerDays !== null &&
     awaitingCustomerDays >= settings.unverifiable_after_days
   ) {
-    due.push("admin_notified");
+    due.push(CALL_PROMPT);
   }
 
   return due;
@@ -185,7 +188,7 @@ async function runJobMonitoring() {
   const confirmed = new Set((confirmationsResult.data || []).map((c) => c.job_id));
   const expertsById = new Map((expertsResult.data || []).map((e) => [e.expert_id, e]));
 
-  const adminEmail = env.MAIL_FROM || env.SMTP_USER;
+  const adminEmail = process.env.JOB_MONITORING_ADMIN_EMAIL || process.env.MAIL_FROM || process.env.SMTP_USER;
   let sentCount = 0;
   const breakdown = {};
 
@@ -206,13 +209,6 @@ async function runJobMonitoring() {
     });
 
     for (const notice of notices) {
-      // Marked before sending: a failed send costs one notice, where the
-      // reverse order would re-send every hour after a crash.
-      const recorded = await monitoring.recordEvent(job.id, notice, {
-        sentTo: notice === "admin_notified" || notice === "escalated" ? adminEmail : providerEmail,
-      });
-      if (!recorded.sent) continue;
-
       const due = formatDate(job.expected_completion_date);
       let to = providerEmail;
       let subject = "";
@@ -233,13 +229,14 @@ async function runJobMonitoring() {
         to = job.customer_email;
         subject = `Reminder: was your work with ${businessName} completed?`;
         body = `<p>We asked whether <strong>${job.job_name}</strong> was completed and have not heard back. If you have a moment, please use the link in our earlier email — otherwise someone will telephone you.</p>`;
+      } else if (notice === CALL_PROMPT) {
+        to = adminEmail;
+        subject = `Telephone verification needed for ${job.reference}`;
+        body = `<p><strong>${job.job_name}</strong> (${businessName}) was reported complete and the customer has not confirmed. Telephone ${job.customer_name} to check whether they received the notification and whether the work was completed.</p>`;
       } else if (notice === "admin_notified") {
         to = adminEmail;
         subject = `Action needed: ${job.reference}`;
-        body =
-          job.status === monitoring.AWAITING_CUSTOMER
-            ? `<p><strong>${job.job_name}</strong> (${businessName}) was reported complete and the customer has not confirmed. Telephone ${job.customer_name} to verify.</p>`
-            : `<p><strong>${job.job_name}</strong> (${businessName}) was due on <strong>${due}</strong> and is still open. The provider has been reminded.</p>`;
+        body = `<p><strong>${job.job_name}</strong> (${businessName}) was due on <strong>${due}</strong> and is still open. The provider has been reminded.</p>`;
       } else if (notice === "escalated") {
         to = adminEmail;
         subject = `Escalation: ${job.reference} is well overdue`;
@@ -247,7 +244,16 @@ async function runJobMonitoring() {
       }
 
       if (to && subject) {
-        await sendMail({ to, subject, text: body.replace(/<[^>]+>/g, ""), html: body });
+        // Claim before sending so concurrent sweeps cannot both email. Release
+        // a failed claim so the next sweep can retry the delivery.
+        const recorded = await monitoring.recordEvent(job.id, notice, { sentTo: to });
+        if (!recorded.sent) continue;
+        const delivery = await sendMail({ to, subject, text: body.replace(/<[^>]+>/g, ""), html: body });
+        if (!delivery.sent) {
+          const { error } = await supabase.from("job_monitoring_events").delete().eq("id", recorded.id);
+          if (error) throw new Error(`Could not release failed notice: ${error.message}`);
+          continue;
+        }
         sentCount += 1;
         breakdown[notice] = (breakdown[notice] || 0) + 1;
       }

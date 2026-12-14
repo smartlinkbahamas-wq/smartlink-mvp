@@ -124,9 +124,11 @@ async function updateSettings(payload) {
  */
 async function recordEvent(jobId, eventType, { sentTo = null, detail = null } = {}) {
   const supabase = requireSupabase();
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("job_monitoring_events")
-    .insert({ job_id: jobId, event_type: eventType, sent_to: sentTo, detail });
+    .insert({ job_id: jobId, event_type: eventType, sent_to: sentTo, detail })
+    .select("id")
+    .single();
 
   if (error) {
     if (error.code === "23505") return { sent: false, reason: "already_sent" };
@@ -134,7 +136,7 @@ async function recordEvent(jobId, eventType, { sentTo = null, detail = null } = 
     console.warn(`[job-monitoring] could not record ${eventType}:`, error.message);
     return { sent: false, reason: "error" };
   }
-  return { sent: true };
+  return { sent: true, id: data.id };
 }
 
 async function listEvents(jobId) {
