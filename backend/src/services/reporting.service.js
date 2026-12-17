@@ -69,7 +69,8 @@ function countBy(rows, field) {
 async function getProviderReport(expertId) {
   const supabase = requireSupabase();
 
-  const [introductions, quotations, invoices, payments, jobs, estimates] = await Promise.all([
+  const trust = require("./lead-trust.service");
+  const [received, quotations, invoices, payments, jobs, estimates] = await Promise.all([
     safeSelect(
       supabase.from("introduction_requests").select("id, status, created_at").eq("expert_id", expertId),
       "introductions",
@@ -117,6 +118,7 @@ async function getProviderReport(expertId) {
     );
   }
 
+  const introductions = trust.eligibleOpportunities(received, await trust.listReportedOpportunityIds(expertId));
   const sentInvoices = invoices.filter((i) => i.status === "sent");
   const outstanding = sentInvoices.reduce(
     (sum, invoice) => sum + Math.max(0, Number(invoice.total) - (paidByInvoice.get(invoice.id) || 0)),
@@ -138,7 +140,8 @@ async function getProviderReport(expertId) {
 
   return {
     inquiries: {
-      received: introductions.length,
+      received: received.length,
+      excludedSuspiciousDeclines: received.length - introductions.length,
       accepted: introductions.filter((i) => i.status === "accepted").length,
       declined: introductions.filter((i) => i.status === "declined").length,
       awaiting: introductions.filter((i) => ["submitted", "pending", "more_info"].includes(i.status)).length,
@@ -233,7 +236,7 @@ async function getAdminReport() {
         supabase.from("provider_followup_surveys").select("resulted_in_job, opportunity_worthwhile, would_accept_similar, request_described_accurately, customer_responsive"),
         "provider surveys",
       ),
-      safeSelect(supabase.from("suspicious_lead_reports").select("id, status, reason"), "suspicious reports"),
+      safeSelect(supabase.from("suspicious_lead_reports").select("id, status, reason, introduction_request_id"), "suspicious reports"),
     ]);
 
   const jobStatus = countBy(jobs, "status");
@@ -241,6 +244,7 @@ async function getAdminReport() {
 
   // --- The funnel, each step against the step before it -------------------
   const leadsWithIntroduction = new Set(introductions.map((i) => i.lead_id).filter(Boolean));
+  const eligible = require("./lead-trust.service").eligibleOpportunities(introductions, suspicious.map(row => row.introduction_request_id));
   const acceptedIntroductions = introductions.filter((i) => i.status === "accepted");
   const sentQuotations = quotations.filter((q) => q.status !== "draft");
   const approvedQuotations = quotations.filter((q) => q.status === "approved");
@@ -248,7 +252,7 @@ async function getAdminReport() {
   const funnel = {
     leads: leads.length,
     reachedAnExpert: rate(leadsWithIntroduction.size, leads.length),
-    acceptedByAnExpert: rate(acceptedIntroductions.length, introductions.length),
+    acceptedByAnExpert: rate(acceptedIntroductions.length, eligible.length),
     quotationsSent: sentQuotations.length,
     quotationsApproved: rate(approvedQuotations.length, sentQuotations.length),
     // Only SmartLink-sourced jobs count toward the platform's own conversion.
@@ -347,6 +351,14 @@ async function getAdminReport() {
   };
 
   // --- Group 3: support and complaints ------------------------------------
+  const [tickets, actions] = await Promise.all([
+    supabase.from("support_tickets").select("status, category, created_at, resolved_at"),
+    supabase.from("improvement_actions").select("status"),
+  ]);
+  const resolved = (tickets.data || []).filter(t => t.resolved_at);
+  const hours = resolved.length ? round2(resolved.reduce((sum, t) => sum + Date.parse(t.resolved_at) - Date.parse(t.created_at), 0) / 3600000 / resolved.length) : null;
+  const complaints = (tickets.data || []).filter(t => t.category === "job_complaint").length;
+  const actionCounts = countBy(actions.data || [], "status");
   const support = {
     disputedJobs: jobStatus.disputed || 0,
     suspiciousLeadReports: {
@@ -356,19 +368,15 @@ async function getAdminReport() {
       dismissed: suspicious.filter((r) => r.status === "dismissed").length,
       byReason: countBy(suspicious, "reason"),
     },
-    // Stated rather than left as an empty section: a report that silently
-    // omits a group reads as "none", which is a different claim from "not
-    // built yet".
     ticketing: {
-      available: false,
-      note: "The support ticket system is not built yet, so complaint volumes and resolution times cannot be reported.",
+      available: !tickets.error, complaints, averageResolutionHours: hours,
+      byStatus: countBy(tickets.data || [], "status"),
+      note: tickets.error ? "Ticket data unavailable." : tickets.data.length + " tickets, including " + complaints + " job complaints. " + (hours === null ? "No resolved tickets yet." : "Average time to resolution is " + hours + " hours."),
     },
   };
-
-  // --- Group 4: continual improvement -------------------------------------
   const improvement = {
-    available: false,
-    note: "The continual improvement register is not built yet. Disputed jobs and suspicious lead reports above are the current sources of improvement candidates.",
+    available: !actions.error, byStatus: actionCounts,
+    note: actions.error ? "Register unavailable." : actions.data.length + " actions, " + (actionCounts.open || 0) + " open, " + (actionCounts.in_progress || 0) + " in progress and " + (actionCounts.completed || 0) + " completed.",
     candidateSignals: {
       disputedJobs: jobStatus.disputed || 0,
       unverifiableJobs: jobStatus.unverifiable || 0,

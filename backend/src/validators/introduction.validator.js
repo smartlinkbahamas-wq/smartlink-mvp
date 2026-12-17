@@ -14,6 +14,7 @@ const introductionItemSchema = z.object({
 });
 
 const createIntroductionRequestsSchema = z.object({
+  verificationProof: z.string().length(64),
   leadId: z.string().uuid().optional(),
   assessmentId: z.string().trim().optional(),
   leadName: z.string().trim().min(2),

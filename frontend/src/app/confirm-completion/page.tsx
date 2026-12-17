@@ -9,11 +9,7 @@ import { CheckCircle2, Loader2, TriangleAlert } from "lucide-react";
  * Four options, exactly as specified. Three of them flag the job for review
  * and offer support — only "completed satisfactorily" closes it.
  *
- * No verification code here, unlike quotation approval. The four options are
- * not a financial commitment, and a second step measurably reduces the
- * response rate — which would push more jobs into the telephone queue, the
- * exact administrative cost this is meant to reduce.
- *
+ * A short emailed code is required when recording the job outcome.
  * The token comes from the URL fragment, which is never sent to a server and
  * never appears in a Referer header.
  */
@@ -95,6 +91,7 @@ function formatDate(value: string | null) {
 }
 
 export default function ConfirmCompletionPage() {
+  const [surveyOnly,setSurveyOnly] = useState(false);
   const [token, setToken] = useState("");
   const [job, setJob] = useState<JobView | null>(null);
   const [alreadyConfirmed, setAlreadyConfirmed] = useState(false);
@@ -104,6 +101,8 @@ export default function ConfirmCompletionPage() {
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [comments, setComments] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [code, setCode] = useState("");
+  const [resent, setResent] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const [done, setDone] = useState("");
 
@@ -120,6 +119,8 @@ export default function ConfirmCompletionPage() {
 
   useEffect(() => {
     const found = readToken();
+    const ratingOnly = new URLSearchParams(location.search).get("survey") === "1";
+    setSurveyOnly(ratingOnly);
     setToken(found);
 
     if (!found) {
@@ -133,7 +134,7 @@ export default function ConfirmCompletionPage() {
       try {
         const result = await post<{
           data: { job: JobView; alreadyConfirmed: boolean };
-        }>("/", found);
+        }>("/", found,{surveyOnly:ratingOnly});
         if (!active) return;
         setJob(result.data.job);
         setAlreadyConfirmed(result.data.alreadyConfirmed);
@@ -150,13 +151,13 @@ export default function ConfirmCompletionPage() {
   }, []);
 
   async function handleSubmit() {
-    if (!outcome) return;
+    if (surveyOnly ? !overallRating : !outcome) return;
     setSubmitting(true);
     setSubmitError("");
 
     try {
-      const result = await post<{ message: string }>("/submit", token, {
-        outcome,
+      const result = await post<{ message: string }>(surveyOnly ? "/survey" : "/submit", token, {
+        code, outcome,
         comments: comments.trim() || undefined,
         // Sent only when the customer actually rated. Omitting them entirely
         // is what keeps the survey optional rather than silently recording
@@ -226,7 +227,7 @@ export default function ConfirmCompletionPage() {
     <main className="min-h-screen bg-[#F7FAFF] px-4 py-10">
       <div className="mx-auto w-full max-w-xl space-y-5">
         <section className="rounded-2xl border border-[#D9E3F3] bg-white p-6">
-          <h1 className="text-2xl font-bold text-[#111827]">Was the work completed?</h1>
+          <h1 className="text-2xl font-bold text-[#111827]">{surveyOnly ? "How was the service?" : "Was the work completed?"}</h1>
           <p className="mt-2 text-sm text-[#5E6F8A]">
             {job.customerName ? `Hello ${job.customerName}, ` : ""}
             <strong>{job.providerName}</strong> has marked this work as completed
@@ -244,7 +245,7 @@ export default function ConfirmCompletionPage() {
         </section>
 
         <section className="rounded-2xl border border-[#D9E3F3] bg-white p-6">
-          <fieldset>
+          {surveyOnly ? <p className="text-sm">Feedback only. This will leave the job status unchanged.</p> : <fieldset>
             <legend className="text-sm font-medium text-[#111827]">Choose one</legend>
             <div className="mt-3 space-y-2">
               {OPTIONS.map((option) => (
@@ -275,7 +276,7 @@ export default function ConfirmCompletionPage() {
                 </label>
               ))}
             </div>
-          </fieldset>
+          </fieldset>}
 
           {outcome && outcome !== "completed_satisfactorily" ? (
             <p className="mt-4 rounded-xl bg-[#FFF7E6] px-4 py-3 text-sm text-[#8A5A00]">
@@ -286,11 +287,11 @@ export default function ConfirmCompletionPage() {
 
           {/* The satisfaction survey. Shown once an outcome is chosen, so the
               customer answers the question that matters first. */}
-          {outcome ? (
+          {outcome || surveyOnly ? (
             <div className="mt-6 border-t border-[#E6EDF9] pt-5">
               <p className="text-sm font-medium text-[#111827]">
                 How would you rate the service overall?{" "}
-                <span className="font-normal text-[#5E6F8A]">(optional)</span>
+                {!surveyOnly && <span className="font-normal text-[#5E6F8A]">(optional)</span>}
               </p>
 
               <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="Overall rating">
@@ -430,6 +431,16 @@ export default function ConfirmCompletionPage() {
             />
           </div>
 
+          {!surveyOnly && <><label className="block text-sm font-semibold">Verification code from your email
+            <input className="mt-2 block w-full rounded-xl border px-4 py-3 tracking-widest" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={e=>setCode(e.target.value.replace(/\D/g, ""))} />
+          </label>
+          <button type="button" disabled={submitting} className="text-sm font-medium text-blue-700 underline" onClick={async () => {
+            setSubmitting(true); setResent(false); setSubmitError("");
+            try { await post("/code",token); setCode(""); setResent(true); }
+            catch (err) { setSubmitError(err instanceof Error ? err.message : "Could not send code."); }
+            finally {setSubmitting(false);}
+          }}>Send a new code</button>
+          {resent && <p role="status">Check your inbox for the new code.</p>}</>}
           {submitError ? (
             <p
               role="alert"
@@ -442,7 +453,7 @@ export default function ConfirmCompletionPage() {
           <button
             type="button"
             onClick={handleSubmit}
-            disabled={!outcome || submitting}
+            disabled={submitting || (surveyOnly ? !overallRating : !outcome || code.length !== 6)}
             className="mt-5 inline-flex items-center gap-2 rounded-xl bg-[#356AF6] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#2C59D8] disabled:cursor-not-allowed disabled:opacity-50"
           >
             {submitting ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}

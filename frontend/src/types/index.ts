@@ -368,7 +368,7 @@ export interface ExpertApplicationRecord {
   expert_category_tags?: string[];
   expert_service_tags?: string[];
   expert_profile_metadata?: Record<string, unknown>;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown> & { introduction_bio?: { text: string; status?: string } };
   status: "under_review" | "needs_info" | "approved" | "rejected" | "flagged";
   submitted_by_user_id?: string | null;
   reviewed_by_user_id?: string | null;
@@ -769,6 +769,7 @@ export type QuotationStatus =
   | "superseded";
 
 export interface Quotation {
+  introduction_request_id: string | null;
   id: string;
   expert_id: string;
   quotation_number: number;
@@ -814,6 +815,7 @@ export interface Quotation {
 }
 
 export interface QuotationInput {
+  introductionRequestId?: string | null;
   customerName: string;
   customerEmail: string;
   customerPhone?: string;
@@ -842,6 +844,8 @@ export interface InvoicePayment {
 }
 
 export interface Invoice {
+  discount_percent: number;
+  discount_amount: number;
   id: string;
   expert_id: string;
   invoice_number: number;
@@ -989,6 +993,7 @@ export interface CustomerInvoiceView {
 // A provider's customer record. Email is the primary identifier -- the
 // database enforces one record per address per provider, case-insensitively.
 export interface Customer {
+  first_introduction_request_id: string | null;
   id: string;
   expert_id: string;
   email: string | null;
@@ -1050,6 +1055,8 @@ export interface AvailabilityBlock {
 export type BookingStatus = "pending" | "confirmed" | "completed" | "cancelled";
 
 export interface Booking {
+  job_id: string | null;
+  introduction_request_id: string | null;
   id: string;
   expert_id: string;
   customer_id: string | null;

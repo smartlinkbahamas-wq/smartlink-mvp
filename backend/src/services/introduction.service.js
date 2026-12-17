@@ -6,6 +6,10 @@ const { trackMetricEvent } = require("./metrics.service");
 
 async function createIntroductionRequests(payload) {
   const supabase = requireSupabase();
+  const verifiedEmail = await require("./lead-trust.service").requireVerifiedCustomer(
+    payload.leadEmail,
+    payload.verificationProof,
+  );
   let leadId = payload.leadId;
   if (!leadId && payload.assessmentId) {
     const lead = await findLeadByAssessmentId(payload.assessmentId);
@@ -13,6 +17,10 @@ async function createIntroductionRequests(payload) {
   }
   if (!leadId) {
     throw new AppError("leadId or resolvable assessmentId is required to create introduction requests.", 400);
+  }
+  const { data: leadRow } = await supabase.from("lead_submissions").select("id, work_email, full_name, phone_number, assessment_id, lead_tier").eq("id", leadId).maybeSingle();
+  if (!leadRow || String(leadRow.work_email).toLowerCase() !== verifiedEmail) {
+    throw new AppError("The verified email does not match this request.", 403);
   }
 
   const requestedExpertIds = Array.from(
@@ -24,12 +32,12 @@ async function createIntroductionRequests(payload) {
 
   const { data: existingExperts, error: expertsError } = await supabase
     .from("experts")
-    .select("expert_id")
+    .select("expert_id, name, tier")
     .in("expert_id", requestedExpertIds);
   if (expertsError) {
     throw new AppError("Failed to validate experts for introduction requests.", 500, expertsError.message);
   }
-  const existingExpertIds = new Set((existingExperts || []).map((item) => item.expert_id));
+  const existingExpertIds = new Map((existingExperts || []).map(item => [item.expert_id, item]));
   const missingExpertIds = requestedExpertIds.filter((id) => !existingExpertIds.has(id));
   if (missingExpertIds.length > 0) {
     throw new AppError(
@@ -42,29 +50,35 @@ async function createIntroductionRequests(payload) {
   const nowIso = now.toISOString();
   const expiresAt = new Date(now.getTime() + 1000 * 60 * 60 * 24 * 14).toISOString();
 
-  const rows = payload.requests.map((request) => ({
+  if (requestedExpertIds.length !== payload.requests.length) throw new AppError("Select each provider once.", 400);
+  const prior = await supabase.from("introduction_requests").select("expert_id").eq("lead_id", leadId).in("expert_id", requestedExpertIds);
+  if (prior.error) throw new AppError("Could not check existing introductions.", 503);
+  const sent = new Set(prior.data.map(r => r.expert_id));
+  const rows = payload.requests.filter(r => !sent.has(r.expertId)).map((request) => ({
     lead_id: leadId,
-    assessment_id: payload.assessmentId || null,
+    assessment_id: leadRow.assessment_id,
+    request_key: leadId + ":" + request.expertId,
     expert_id: request.expertId,
-    expert_name: request.expertName,
-    lead_name: payload.leadName,
-    lead_email: payload.leadEmail,
-    lead_phone: payload.leadPhone || null,
+    expert_name: existingExpertIds.get(request.expertId).name,
+    lead_name: leadRow.full_name,
+    lead_email: verifiedEmail,
+    lead_phone: leadRow.phone_number || null,
     service_ids: request.serviceIds || [],
     service_names: request.serviceNames || [],
     category: request.category || null,
     urgency_level: request.urgencyLevel || null,
     budget_preference: request.budgetPreference || null,
-    billable: Boolean(request.billable),
-    lead_tier: request.leadTier || null,
-    expert_tier: request.expertTier || null,
+    billable: leadRow.lead_tier === "premium",
+    lead_tier: leadRow.lead_tier,
+    expert_tier: ({ featured: "featured", verified: "premium" })[existingExpertIds.get(request.expertId).tier] || "basic",
     status: "submitted",
     created_at: nowIso,
   }));
 
+  if (!rows.length) return { leadId, requests: [], reviewTokens: [] };
   const { data, error } = await supabase
     .from("introduction_requests")
-    .insert(rows)
+    .upsert(rows, { onConflict: "request_key", ignoreDuplicates: true })
     .select("*");
 
   if (error) {
@@ -86,6 +100,7 @@ async function createIntroductionRequests(payload) {
     });
   }
 
+  await Promise.all((data || []).map(row => require("./notice.service").notifyLead(row.expert_id)));
   const tokenOutputs = [];
   for (const row of data || []) {
     const rawToken = createRawToken();

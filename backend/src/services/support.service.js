@@ -293,6 +293,7 @@ async function setProviderSummary(ticketId, summary, adminUserId, req = null) {
     visibleTo: "provider",
   });
 
+  await require("./notice.service").notifyProvider(data.expert_id, "SmartLink complaint review", "An administrator has prepared a summary. Open Support to read it and respond.");
   return data;
 }
 
@@ -345,7 +346,7 @@ async function decideOriginalShare(ticketId, { share, reason, adminUserId }, req
 
   const { data: ticket, error: loadError } = await supabase
     .from("support_tickets")
-    .select("id, original_requested_at, original_shared_at")
+    .select("id, expert_id, original_requested_at, original_shared_at")
     .eq("id", ticketId)
     .maybeSingle();
 
@@ -382,6 +383,7 @@ async function decideOriginalShare(ticketId, { share, reason, adminUserId }, req
       notes: reason?.trim() || null,
     });
 
+    await require("./notice.service").notifyProvider(ticket.expert_id, "SmartLink review decision", "Your request for the original complaint was declined.");
     return { shared: false };
   }
 
@@ -420,6 +422,7 @@ async function decideOriginalShare(ticketId, { share, reason, adminUserId }, req
     notes: reason?.trim() || null,
   });
 
+  await require("./notice.service").notifyProvider(ticket.expert_id, "SmartLink review decision", "The administrator has shared the original complaint in Support.");
   return { shared: true, sharedAt: data.original_shared_at };
 }
 
@@ -497,6 +500,7 @@ async function updateTicket(ticketId, { status, priority, assignedToUserId, reso
   });
 
   if (status) {
+    if (data.category !== "job_complaint" || data.provider_summary) await require("./notice.service").notifyProvider(data.expert_id, "SmartLink support decision", "Open Support to review your updated ticket.");
     await addMessage(ticketId, {
       authorType: "system",
       authorUserId: adminUserId,

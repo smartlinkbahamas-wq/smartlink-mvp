@@ -22,7 +22,7 @@ import {
   createQuotation,
   updateQuotation,
   sendQuotation,
-  extendQuotationValidity,
+  extendQuotationValidity, customerDraft, getQuoteBasis, quoteLibrary, changeLibrary, type QuoteLibrary, type QuoteTemplate,
   reviseQuotation,
   deleteQuotation,
   downloadQuotationPdf,
@@ -30,7 +30,8 @@ import {
   createJobFromQuotation,
   formatMoney,
 } from "@/lib/business-hub-api";
-import type { DocumentLineItem, Quotation, QuotationInput } from "@/types";
+import { getMyServiceMenu } from "@/lib/backend-api";
+import type { ServiceMenuItem, DocumentLineItem, Quotation, QuotationInput } from "@/types";
 
 /**
  * Quotations.
@@ -63,6 +64,8 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 interface Draft {
+  introductionRequestId?: string | null;
+  sourceEstimateId?: string | null;
   id: string | null;
   customerName: string;
   customerEmail: string;
@@ -112,7 +115,7 @@ function formatDate(value: string | null) {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? "—"
-    : date.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+    : date.toLocaleString("en-GB", { hour:"2-digit", minute:"2-digit", day: "numeric", month: "short", year: "numeric" });
 }
 
 export default function QuotationsPage() {
@@ -124,6 +127,9 @@ export default function QuotationsPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [library,setLibrary] = useState<QuoteLibrary>();
+  const [menu,setMenu] = useState<ServiceMenuItem[]>([]);
+  const [category,setCategory] = useState("");
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
@@ -146,6 +152,22 @@ export default function QuotationsPage() {
         }
         const rows = await listQuotations(token);
         if (active) setQuotations(rows);
+        const params = new URLSearchParams(window.location.search);
+        const estimate = params.get("estimate");
+        const [saved, services, customer, basis] = await Promise.all([
+          quoteLibrary(token), getMyServiceMenu(token),customerDraft(token),estimate ? getQuoteBasis(estimate,token) : null,
+        ]);
+        if (!active) return;
+        setMenu(services.data.items.filter(item=>item.is_active));
+        setLibrary(saved);
+        const tags = (saved.categories || []).join(" ").toLowerCase();
+        const match = saved.suggestions.find(s => s.category.toLowerCase().split(" / ").some(c => tags.includes(c)));
+        setCategory(match?.category || (/food|cater/.test(tags) ? "Caterer" : /makeup|beauty/.test(tags) ? "Makeup artist" : /photo/.test(tags) ? "Photographer" : /electri|handyman/.test(tags) ? "Electrician / Handyman" : /flor/.test(tags) ? "Florist" : ""));
+        if (customer || basis) {
+          setDraft({...EMPTY,...customer,...(basis ? {jobName:basis.jobName, customerSummary:basis.customerSummary || "",sourceEstimateId:estimate,
+            lineItems:[{label:basis.jobName,quantity:1,unitPrice:basis.finalPrice}]} : {})});
+          setEditorOpen(true);
+        }
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : "Could not load your quotations.");
       } finally {
@@ -218,6 +240,7 @@ export default function QuotationsPage() {
   function openEdit(quotation: Quotation) {
     setDraft({
       id: quotation.id,
+      sourceEstimateId: quotation.source_estimate_id, introductionRequestId: quotation.introduction_request_id,
       customerName: quotation.customer_name,
       customerEmail: quotation.customer_email,
       customerPhone: quotation.customer_phone || "",
@@ -247,6 +270,7 @@ export default function QuotationsPage() {
 
   function buildPayload(): QuotationInput {
     return {
+      sourceEstimateId:draft.sourceEstimateId, introductionRequestId:draft.introductionRequestId,
       customerName: draft.customerName.trim(),
       customerEmail: draft.customerEmail.trim(),
       customerPhone: draft.customerPhone.trim() || undefined,
@@ -272,8 +296,41 @@ export default function QuotationsPage() {
       taxLabel: draft.taxLabel.trim() || undefined,
       additionalCosts: num(draft.additionalCosts),
       additionalCostsLabel: draft.additionalCostsLabel.trim() || undefined,
-      validityDays: num(draft.validityDays) || 30,
+      validityDays: num(draft.validityDays),
     };
+  }
+
+  function addLine(line:DocumentLineItem) {
+    setDraft(current=>({...current, lineItems:[...current.lineItems.filter(item=>item.label.trim()), line]}));
+  }
+  function applyTemplate(t:QuoteTemplate) {
+    if (draft.lineItems.some(i=>i.label) && !window.confirm("Replace the current lines and terms with this template?")) return;
+    setDraft({...EMPTY, id:draft.id, customerName:draft.customerName,customerEmail:draft.customerEmail,customerPhone:draft.customerPhone,
+      introductionRequestId:draft.introductionRequestId,jobName:t.jobName, customerSummary:t.customerSummary || "",terms:t.terms || "",
+      lineItems:t.lineItems, discountPercent:String(t.discountPercent || ""),discountAmount:String(t.discountAmount || ""),discountReason:t.discountReason || "",
+      taxRatePercent:library?.vatEligible ? String(t.taxRatePercent || "") : "",taxLabel:t.taxLabel || "VAT",additionalCosts:String(t.additionalCosts || ""),
+      additionalCostsLabel:t.additionalCostsLabel || "Delivery and setup",validityDays:String(t.validityDays || 30)});
+  }
+  async function saveLibrary(kind:"template"|"item", id?:string, line?:DocumentLineItem, remove=false) {
+    const token = requireToken();
+    if (!token || (remove && !confirm("Remove this saved entry?"))) return;
+    let body;
+    if (!remove && kind === "template") {
+      const name = window.prompt("Template name. Check your summary, terms and lines for personal details before saving.",library?.templates.find(t=>t.id===id)?.name || draft.jobName)?.trim();
+      if (!name) return;
+      const template: Partial<QuotationInput> = buildPayload();
+      delete template.customerName; delete template.customerEmail; delete template.customerPhone;
+      delete template.introductionRequestId; delete template.sourceEstimateId;
+      body={name, template};
+    } else if (!remove) {
+      const label = window.prompt("Saved item name",line?.label)?.trim();
+      if (!label) return;
+      const price = window.prompt("Unit price",String(line?.unitPrice ?? 0));
+      if (price === null) return;
+      body={line:{label,unitPrice:price,description:line?.description || undefined,unit:line?.unit || undefined}};
+    }
+    try { setLibrary(await changeLibrary(token,kind,id,body)); setFormError(""); }
+    catch(err) {setFormError(err instanceof Error ? err.message : "Unable to update your library.");}
   }
 
   async function handleSave() {
@@ -531,12 +588,12 @@ export default function QuotationsPage() {
                   {quotation.status === "sent" ? (
                     <button
                       type="button"
-                      onClick={() => handleExtend(quotation, 7)}
+                      onClick={() => { const days = Number(prompt("Extend by how many days? Fractions are allowed.", "7")); if (days > 0) handleExtend(quotation, days); }}
                       disabled={busy}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
                     >
                       <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                      Extend 7 days
+                      Extend validity
                     </button>
                   ) : null}
 
@@ -660,6 +717,37 @@ export default function QuotationsPage() {
                 </div>
               </div>
 
+              <details className="rounded-xl border border-blue-100 bg-blue-50/40 p-4 text-sm dark:border-gray-600">
+                <summary className="cursor-pointer font-semibold text-blue-700 dark:text-blue-300">Services, suggested charges and saved templates</summary>
+                <div className="mt-4 space-y-3">
+                  <div className="flex flex-wrap gap-2">
+                    {menu.map(s=><React.Fragment key={s.id}>
+                      <button type="button" className="rounded-lg border bg-white px-3 py-2 text-gray-800" onClick={()=>addLine({label:s.name,quantity:1,unitPrice:s.price ?? 0})}>+ {s.name} · {s.pricing_mode === "request_quote" ? "Enter price" : (s.pricing_mode === "starting_from" ? "From " : "") + formatMoney(s.price ?? 0)}</button>
+                      {s.additional_charges.map(extra=><button key={extra.label} type="button" className="rounded-lg border px-2 py-1" onClick={()=>addLine({label:extra.label,quantity:1,unitPrice:extra.amount})}>+ {extra.label} · {formatMoney(extra.amount)}</button>)}
+                    </React.Fragment>)}
+                  </div>
+                  <select aria-label="Suggestions by category" value={category} onChange={e=>setCategory(e.target.value)} className={inputClass}>
+                    <option value="">Choose a business category</option>
+                    {[...new Set(library?.suggestions.map(s=>s.category))].map(c=><option key={c}>{c}</option>)}
+                  </select>
+                  <div className="flex flex-wrap gap-2">{library?.suggestions.filter(s=>s.category===category).map(s=><button type="button" className="rounded-lg border px-2 py-1" key={s.label} onClick={()=>addLine(s.charge_type === "informational" ? {label:s.label,informational:true,value:""} : {label:s.label,quantity:1,unitPrice:0})}>+ {s.label}{s.charge_type === "informational" ? " (info)" : ""}</button>)}</div>
+                  <p className="font-semibold">Saved items</p>
+                  {library?.items.map(i=>{
+                    const line={label:i.label,unitPrice:i.unit_price,description:i.description,unit:i.unit,quantity:1};
+                    return <div className="flex flex-wrap gap-3" key={i.id}>
+                      <button type="button" className="mr-auto font-medium" onClick={()=>addLine(line)}>+ {i.label} · {formatMoney(i.unit_price)}</button>
+                      <button type="button" onClick={()=>saveLibrary("item",i.id,line)}>Edit</button><button type="button" onClick={()=>saveLibrary("item",i.id,undefined,true)}>Remove</button>
+                    </div>;
+                  })}
+                  {draft.lineItems.filter(i=>i.label && !i.informational).map((i,n)=><button key={n} className="mr-3 text-blue-700" type="button" onClick={()=>saveLibrary("item",undefined,i)}>Save {i.label}</button>)}
+                  <p className="font-semibold">Templates</p>
+                  {library?.templates.map(t=><div className="flex flex-wrap gap-3" key={t.id}>
+                    <button type="button" className="mr-auto font-medium" onClick={()=>applyTemplate(t.template)}>Use {t.name}</button>
+                    <button type="button" onClick={()=>saveLibrary("template",t.id)}>Replace with draft</button><button type="button" onClick={()=>saveLibrary("template",t.id,undefined,true)}>Remove</button>
+                  </div>)}
+                  <button type="button" className="font-semibold text-blue-700" onClick={()=>saveLibrary("template")}>Save draft as template</button>
+                </div>
+              </details>
               <div>
                 <label htmlFor="q-job" className="mb-1 block text-sm font-medium text-gray-900 dark:text-white">Job name</label>
                 <input id="q-job" value={draft.jobName} onChange={(e) => setDraft({ ...draft, jobName: e.target.value })} className={inputClass} />
@@ -772,7 +860,7 @@ export default function QuotationsPage() {
                 </div>
                 <div>
                   <label htmlFor="q-tax-rate" className="mb-1 block text-sm font-medium text-gray-900 dark:text-white">Tax rate %</label>
-                  <input id="q-tax-rate" inputMode="decimal" value={draft.taxRatePercent} onChange={(e) => setDraft({ ...draft, taxRatePercent: digits(e.target.value) })} placeholder="0" className={inputClass} />
+                  <input disabled={!library?.vatEligible} title={library?.vatEligible ? undefined : "Add your VAT registration in your profile first"} id="q-tax-rate" inputMode="decimal" value={draft.taxRatePercent} onChange={(e) => setDraft({ ...draft, taxRatePercent: digits(e.target.value) })} placeholder="0" className={inputClass} />
                   <p className="mt-1 text-xs text-gray-500">
                     Only a VAT-registered business can charge tax. Add your registration in Profile
                     first, or this will be refused.
@@ -792,8 +880,8 @@ export default function QuotationsPage() {
               </div>
 
               <div>
-                <label htmlFor="q-validity" className="mb-1 block text-sm font-medium text-gray-900 dark:text-white">Valid for (days)</label>
-                <input id="q-validity" inputMode="numeric" value={draft.validityDays} onChange={(e) => setDraft({ ...draft, validityDays: e.target.value.replace(/\D/g, "") })} className={inputClass} />
+                <label htmlFor="q-validity" className="mb-1 block text-sm font-medium text-gray-900 dark:text-white">Valid for (days, including fractions such as 0.5 for 12 hours)</label>
+                <input id="q-validity" inputMode="decimal" value={draft.validityDays} onChange={(e) => setDraft({ ...draft, validityDays: digits(e.target.value) })} className={inputClass} />
                 <p className="mt-1 text-xs text-gray-500">
                   30 days by default. Shorter is allowed — 1, 3 or 7 days for fast-moving work.
                   Validity does not reserve an appointment slot.

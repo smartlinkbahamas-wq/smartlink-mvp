@@ -16,6 +16,7 @@ create table if not exists customer_email_verifications (
   code_hash text not null,
   expires_at timestamptz not null,
   consumed_at timestamptz,
+  proof_hash text,
   attempts integer not null default 0,
   max_attempts integer not null default 5,
   -- Kept for abuse investigation, not for identification.

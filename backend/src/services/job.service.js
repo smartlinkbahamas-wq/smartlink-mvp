@@ -66,7 +66,7 @@ function decorate(job) {
     ...job,
     overdue_days: days !== null && days > 0 ? days : 0,
     is_overdue: days !== null && days > 0,
-    work_started: WORK_STARTED.includes(job.status),
+    work_started: Boolean(job.work_started_at) || WORK_STARTED.includes(job.status),
   };
 }
 
@@ -136,12 +136,14 @@ async function insertJob(expertId, fields) {
 /**
  * A job entered by hand.
  *
- * Forced to source 'provider_entered' regardless of what the request says.
- * Allowing a client to declare its own job 'smartlink' would let a provider
- * attribute off-platform work to the platform, and every conversion figure
- * downstream is computed from this field.
+ * An accepted introduction establishes SmartLink provenance.
  */
 async function createManualJob(expertId, payload) {
+  const intro = await require("./hub-origin.service").acceptedIntroduction(expertId,payload.introductionRequestId,payload.customerEmail);
+  const customerId = await require("./customer.service").findOrCreateForDocument(expertId, {
+    fullName: payload.customerName, email: payload.customerEmail, phone: payload.customerPhone,
+    introductionRequestId: intro?.id, leadId: intro?.lead_id,
+  });
   return insertJob(expertId, {
     customer_name: String(payload.customerName).trim(),
     customer_email: payload.customerEmail?.trim().toLowerCase() || null,
@@ -153,7 +155,8 @@ async function createManualJob(expertId, payload) {
       : round2(payload.agreedPrice),
     expected_completion_date: payload.expectedCompletionDate || null,
     service_menu_item_id: payload.serviceMenuItemId || null,
-    source: "provider_entered",
+    customer_id: customerId, lead_id: intro?.lead_id, introduction_request_id: intro?.id,
+    source: intro ? "smartlink" : "provider_entered",
     status: payload.expectedCompletionDate ? "scheduled" : "awarded",
   });
 }
@@ -193,6 +196,7 @@ async function createFromQuotation(expertId, quotationId, payload = {}) {
 
   return insertJob(expertId, {
     quotation_id: quotationId,
+    customer_id: quotation.customer_id,
     lead_id: quotation.lead_id,
     introduction_request_id: quotation.introduction_request_id,
     customer_name: quotation.customer_name,
@@ -220,6 +224,9 @@ async function updateJobStatus(expertId, jobId, { status, actualCompletionDate, 
   const supabase = requireSupabase();
   const job = await getJob(expertId, jobId);
 
+  if (["cancelled", "provider_completed", "customer_confirmed", "disputed", "unverifiable"].includes(job.status)) {
+    throw new AppError("This job is closed or awaiting customer review.", 409);
+  }
   if (!PROVIDER_SETTABLE.includes(status)) {
     throw new AppError(
       "That status can only be set by the customer or an administrator.",
@@ -247,11 +254,13 @@ async function updateJobStatus(expertId, jobId, { status, actualCompletionDate, 
     completion_notes: notes?.trim() || job.completion_notes,
     updated_at: new Date().toISOString(),
   };
+  if (status === "provider_completed") update.completion_requested_at = update.updated_at;
   if (actualCompletionDate) update.actual_completion_date = actualCompletionDate;
 
   const { data, error } = await supabase
     .from("jobs")
     .update(update)
+    .eq("status",job.status)
     .eq("id", jobId)
     .eq("expert_id", expertId)
     .select("*")
@@ -328,13 +337,14 @@ async function reviseExpectedDate(expertId, jobId, { requestedDate, reason }, re
   const supabase = requireSupabase();
   const job = await getJob(expertId, jobId);
 
-  if (["customer_confirmed", "cancelled", "unverifiable"].includes(job.status)) {
+  if (["customer_confirmed", "cancelled", "unverifiable", "provider_completed", "disputed"].includes(job.status)) {
     throw new AppError("This job is closed and its dates can no longer be changed.", 409, {
       code: "job_closed",
     });
   }
 
   const needsApproval = job.work_started;
+  if (needsApproval && !reason?.trim()) throw new AppError("Give a reason for the change.", 400);
 
   const { data: revision, error } = await supabase
     .from("job_date_revisions")
@@ -343,7 +353,7 @@ async function reviseExpectedDate(expertId, jobId, { requestedDate, reason }, re
       expert_id: expertId,
       previous_date: job.expected_completion_date,
       requested_date: requestedDate,
-      reason: String(reason).trim(),
+      reason: reason?.trim() || "Rescheduled before work began",
       approval_status: needsApproval ? "pending" : "auto",
     })
     .select("*")

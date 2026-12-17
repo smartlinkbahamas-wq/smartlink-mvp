@@ -4,7 +4,7 @@ import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Flag, Loader2, ShieldCheck, X } from "lucide-react";
 
-import { getExpertDashboardData, updateOpportunityStatus } from "@/lib/backend-api";
+import { getExpertDashboardData, updateOpportunityStatus, type DashboardOpportunity } from "@/lib/backend-api";
 import {
   reportSuspiciousLead,
   SUSPICIOUS_LEAD_REASONS,
@@ -21,7 +21,7 @@ interface ReportableOpportunity {
 
 export default function OpportunitiesPage() {
   const router = useRouter();
-  const [opportunities, setOpportunities] = useState<any[]>([]);
+  const [opportunities, setOpportunities] = useState<DashboardOpportunity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -199,9 +199,6 @@ export default function OpportunitiesPage() {
                       {opp.clientName}
                     </h3>
                     <div className="flex flex-wrap items-center gap-3 text-sm text-gray-500 mt-1">
-                      <span className="bg-green-100 text-green-700 px-2 py-0.5 rounded font-medium">
-                        {opp.matchScore}% Match
-                      </span>
                       <span>{opp.category}</span>
                       {reported ? (
                         <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
@@ -217,6 +214,13 @@ export default function OpportunitiesPage() {
                 </div>
 
                 <p className="text-gray-700 dark:text-gray-300 mb-6">{opp.description}</p>
+                {opp.appointment && (
+                  <div className="mb-4 rounded-lg bg-blue-50 p-3 text-sm text-blue-900 dark:bg-blue-950 dark:text-blue-100">
+                    <strong>{opp.appointment.service_name} requested for {opp.appointment.scheduled_on} at {opp.appointment.starts_at.slice(0, 5)} (Bahamas time)</strong>
+                    <p>Accepting this lead leaves the appointment pending. Passing declines the request.</p>
+                    <button type="button" className="mt-1 font-medium underline" onClick={() => router.push("/expert-dashboard/calendar?day=" + opp.appointment?.scheduled_on)}>Review in calendar</button>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 md:grid-cols-3 gap-4 mb-6">
                   <div className="bg-gray-50 dark:bg-gray-700/50 p-3 rounded-lg">

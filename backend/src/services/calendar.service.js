@@ -2,15 +2,7 @@ const { AppError } = require("../utils/app-error");
 const { requireSupabase } = require("../utils/supabase-guard");
 
 /**
- * Business calendar, phase 1.
- *
- * What a provider can do here: see their week, add bookings by hand including
- * ones that came from outside SmartLink, block time they are unavailable, and
- * have confirmed SmartLink work appear automatically.
- *
- * Customers cannot yet view availability or request bookings -- that is phase
- * 2, and it needs the public-facing availability read this file already
- * provides, so the shape is deliberate rather than accidental.
+ * Provider calendar. Public requests only receive available times through the appointment service.
  *
  * All times are local date + clock time with no timezone. An appointment is
  * "three o'clock on Tuesday" to both parties; storing it as an instant would
@@ -30,6 +22,7 @@ function tableIsMissing(error) {
 }
 
 function guard(error, message) {
+  if (error.code === "23P01" || error.code === "23505") throw new AppError("This time or request is unavailable. Check working hours, blocks and pending bookings.",409);
   if (tableIsMissing(error)) {
     throw new AppError(NOT_INSTALLED, 503, { code: "calendar_not_installed" });
   }
@@ -280,11 +273,9 @@ async function findConflicts(expertId, { scheduledOn, startsAt, durationMinutes,
 async function createBooking(expertId, payload, { allowOverlap = false } = {}) {
   const supabase = requireSupabase();
 
-  const conflicts = await findConflicts(expertId, {
-    scheduledOn: payload.scheduledOn,
-    startsAt: payload.startsAt,
-    durationMinutes: payload.durationMinutes || 60,
-  });
+  const intro = await require("./hub-origin.service").acceptedIntroduction(expertId,payload.introductionRequestId,payload.customerEmail);
+  if (intro && !["pending","confirmed"].includes(payload.status || "confirmed")) throw new AppError("Confirm the appointment before recording the outcome.",409);
+  const conflicts = await findConflicts(expertId, payload);
 
   if (conflicts.length > 0 && !allowOverlap) {
     throw new AppError(
@@ -320,10 +311,8 @@ async function createBooking(expertId, payload, { allowOverlap = false } = {}) {
       starts_at: payload.startsAt,
       duration_minutes: payload.durationMinutes || 60,
       status: payload.status || "confirmed",
-      // Forced: a provider entering a booking by hand did not get it from the
-      // platform, and letting the client say otherwise would corrupt the
-      // SmartLink-versus-own-work split in reporting.
-      source: "manual",
+      source: intro ? "smartlink" : "manual", lead_id:intro?.lead_id, introduction_request_id:intro?.id,
+      allow_overlap: !intro && allowOverlap,
       notes: payload.notes?.trim() || null,
     })
     .select("*")
@@ -338,12 +327,14 @@ async function createBooking(expertId, payload, { allowOverlap = false } = {}) {
     guard(error, "Could not save that booking.");
   }
 
+  if (data.source === "smartlink" && data.status === "confirmed") await notifyDecision(data, data.status);
   return { booking: decorate(data), conflicts };
 }
 
 async function updateBooking(expertId, bookingId, payload, { allowOverlap = false } = {}) {
   const supabase = requireSupabase();
-  await getBooking(expertId, bookingId); // ownership check
+  const existing = await getBooking(expertId,bookingId);
+  if (existing.source === "smartlink") throw new AppError("Use the appointment decision controls for a SmartLink request.",409);
 
   const conflicts = await findConflicts(expertId, {
     scheduledOn: payload.scheduledOn,
@@ -372,9 +363,12 @@ async function updateBooking(expertId, bookingId, payload, { allowOverlap = fals
       starts_at: payload.startsAt,
       duration_minutes: payload.durationMinutes || 60,
       notes: payload.notes?.trim() || null,
+      allow_overlap:allowOverlap, status:payload.status || existing.status,
       // Moving an appointment means the customer should be reminded about the
       // new time, so a reminder already sent no longer counts.
       reminder_sent_at: null,
+      customer_reminded_at: null,
+      provider_reminded_at: null,
       updated_at: new Date().toISOString(),
     })
     .eq("id", bookingId)
@@ -398,9 +392,25 @@ async function updateBookingStatus(expertId, bookingId, status) {
   }
 
   const supabase = requireSupabase();
+  const current = await getBooking(expertId,bookingId);
+  if (current.status === status) return current;
+  if (current.source === "smartlink") {
+    if (current.job_id && current.status === "confirmed" && ["cancelled","completed"].includes(status)) {
+      const now = require("./appointment-request.service").currentLocalTime();
+      const today = now.slice(0, 10);
+      if (status === "completed" && current.scheduled_on + " " + current.starts_at.slice(0, 5) > now) throw new AppError("This appointment is in the future.",409);
+      await require("./job.service").updateJobStatus(expertId,current.job_id,{
+        status:status === "completed" ? "provider_completed" : status,actualCompletionDate:status === "completed" ? today : undefined,
+      });
+      if (status === "cancelled") await notifyDecision(current,status);
+      return getBooking(expertId,bookingId);
+    }
+    if (current.status !== "pending" || !["confirmed","cancelled"].includes(status)) throw new AppError("Confirm or decline a pending booking first.",409);
+  }
   const { data, error } = await supabase
     .from("bookings")
     .update({ status, updated_at: new Date().toISOString() })
+    .eq("status",current.status)
     .eq("id", bookingId)
     .eq("expert_id", expertId)
     .select("*")
@@ -410,7 +420,13 @@ async function updateBookingStatus(expertId, bookingId, status) {
   if (!data) {
     throw new AppError("That booking could not be found.", 404, { code: "booking_not_found" });
   }
+  if (data.source === "smartlink") await notifyDecision(data,status);
   return decorate(data);
+}
+
+async function notifyDecision(booking,status) {
+  if (booking.customer_email) await require("./mail.service").sendMail({to:booking.customer_email,subject:"SmartLink appointment " + status,
+    text: "Your appointment for " + (booking.service_name || "service") + " on " + booking.scheduled_on + " at " + booking.starts_at.slice(0,5) + " (Bahamas time) is " + status + "."});
 }
 
 async function deleteBooking(expertId, bookingId) {
@@ -418,6 +434,7 @@ async function deleteBooking(expertId, bookingId) {
   const { data, error } = await supabase
     .from("bookings")
     .delete()
+    .eq("source","manual")
     .eq("id", bookingId)
     .eq("expert_id", expertId)
     .select("id")

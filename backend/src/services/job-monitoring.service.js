@@ -64,6 +64,11 @@ function daysFromExpected(expectedDate) {
   return Math.round((today - expected) / (24 * 60 * 60 * 1000));
 }
 
+function daysAwaitingCustomer(job) {
+  if (job.completion_requested_at) return Math.floor((Date.now() - Date.parse(job.completion_requested_at)) / 86400000);
+  return daysFromExpected(job.actual_completion_date);
+}
+
 const DEFAULT_SETTINGS = {
   provider_reminder_days_before: 2,
   completion_request_days_after: 0,
@@ -194,7 +199,7 @@ async function getConfirmation(jobId) {
  * anything else is a job an administrator needs to look at, which is the whole
  * point of asking.
  */
-async function recordConfirmation(jobId, { outcome, comments, supportRequested, secureLinkId }) {
+async function recordConfirmation(jobId, { outcome, comments, supportRequested, secureLinkId, byPhone = false }) {
   if (!CONFIRMATION_OUTCOMES.includes(outcome)) {
     throw new AppError("Choose one of the four options.", 400, { code: "invalid_outcome" });
   }
@@ -208,7 +213,7 @@ async function recordConfirmation(jobId, { outcome, comments, supportRequested, 
       outcome,
       comments: comments?.trim() || null,
       support_requested: Boolean(supportRequested),
-      verification_method: "secure_link",
+      verification_method: byPhone ? "telephone" : "email_code",
       secure_link_id: secureLinkId || null,
     })
     .select("*")
@@ -225,16 +230,10 @@ async function recordConfirmation(jobId, { outcome, comments, supportRequested, 
 
   const nextStatus = outcome === "completed_satisfactorily" ? "customer_confirmed" : "disputed";
 
-  const { error: jobError } = await supabase
-    .from("jobs")
-    .update({ status: nextStatus, updated_at: new Date().toISOString() })
-    .eq("id", jobId);
-
-  if (jobError) {
-    // The customer's answer is recorded, which is the part that matters. A
-    // failed status update is recoverable by an administrator; losing the
-    // answer is not.
-    console.warn("[job-monitoring] confirmation recorded but status not updated:", jobError.message);
+  // A database trigger settles the job in the same transaction as the answer.
+  if (nextStatus === "disputed") {
+    const {data: job} = await supabase.from("jobs").select("expert_id").eq("id",jobId).maybeSingle();
+    await require("./notice.service").notifyProvider(job?.expert_id, "SmartLink job under review", "A completion has been disputed. An administrator will review it. Check Jobs for updates.");
   }
 
   const { recordStageEvent } = require("./pipeline.service");
@@ -243,8 +242,8 @@ async function recordConfirmation(jobId, { outcome, comments, supportRequested, 
     subjectId: jobId,
     fromStage: AWAITING_CUSTOMER,
     toStage: nextStatus,
-    actorType: "client",
-    source: "customer_confirmation",
+    actorType: byPhone ? "admin" : "client",
+    source: byPhone ? "telephone_confirmation" : "customer_confirmation",
     notes: `Customer reported: ${outcome.replace(/_/g, " ")}.`,
   });
 
@@ -278,6 +277,10 @@ async function listVerificationAttempts(jobId) {
  */
 async function recordVerificationAttempt(jobId, { outcome, notes, recordedByUserId }) {
   const supabase = requireSupabase();
+  const {data:job} = await supabase.from("jobs").select("status,actual_completion_date,completion_requested_at").eq("id",jobId).maybeSingle();
+  if (!job || job.status !== AWAITING_CUSTOMER || daysAwaitingCustomer(job) < (await getSettings()).unverifiable_after_days) {
+    throw new AppError("This job is not due for telephone verification yet.",409);
+  }
   const existing = await listVerificationAttempts(jobId);
 
   const { data, error } = await supabase
@@ -307,6 +310,9 @@ async function recordVerificationAttempt(jobId, { outcome, notes, recordedByUser
   }
 
   const settings = await getSettings();
+  if (["reached_confirmed", "reached_disputed"].includes(outcome)) {
+    await recordConfirmation(jobId, {outcome: outcome === "reached_confirmed" ? "completed_satisfactorily" : "not_completed", comments: notes, byPhone: true});
+  }
   const attempts = [...existing, data];
   const reached = attempts.some((attempt) => REACHED_OUTCOMES.includes(attempt.outcome));
 
@@ -343,7 +349,7 @@ async function markUnverifiable(jobId, { reason, recordedByUserId } = {}, req = 
     );
   }
 
-  if (attempts.length < settings.required_phone_attempts) {
+  if (attempts.length < Math.max(2, settings.required_phone_attempts)) {
     throw new AppError(
       `Record ${settings.required_phone_attempts} telephone attempts before marking this unverifiable. ${attempts.length} so far.`,
       409,
@@ -357,7 +363,8 @@ async function markUnverifiable(jobId, { reason, recordedByUserId } = {}, req = 
 
   const { data, error } = await supabase
     .from("jobs")
-    .update({ status: "unverifiable", updated_at: new Date().toISOString() })
+    .update({ status: "unverifiable", unverifiable_email_pending:true, updated_at: new Date().toISOString() })
+    .eq("status", AWAITING_CUSTOMER)
     .eq("id", jobId)
     .select("*")
     .maybeSingle();
@@ -398,6 +405,8 @@ async function markUnverifiable(jobId, { reason, recordedByUserId } = {}, req = 
     notes: reason?.trim() || null,
   });
 
+  await require("./job-monitoring-runner.service").sendUnverifiable(data);
+  await require("./notice.service").notifyProvider(data.expert_id, "SmartLink completion review", "After two unsuccessful calls we could not verify completion of " + data.reference + ". It is recorded separately as unverifiable.");
   return data;
 }
 
@@ -446,7 +455,7 @@ async function listJobsNeedingAttention() {
   const { data: jobs, error } = await supabase
     .from("jobs")
     .select(
-      "id, expert_id, reference, customer_name, customer_email, customer_phone, job_name, status, source, agreed_price, currency, expected_completion_date, original_expected_completion_date, actual_completion_date, created_at",
+      "id, expert_id, reference, customer_name, customer_email, customer_phone, job_name, status, source, agreed_price, currency, expected_completion_date, original_expected_completion_date, actual_completion_date, completion_requested_at, created_at",
     )
     .in("status", [...OPEN_STATUSES, AWAITING_CUSTOMER, "disputed"])
     .order("expected_completion_date", { ascending: true, nullsFirst: false });
@@ -504,13 +513,13 @@ async function listJobsNeedingAttention() {
       customer_reached: reached,
       awaiting_customer_days:
         job.status === AWAITING_CUSTOMER && job.actual_completion_date
-          ? daysFromExpected(job.actual_completion_date)
+          ? daysAwaitingCustomer(job)
           : null,
       needs_telephone_verification:
         job.status === AWAITING_CUSTOMER &&
         !confirmationByJob.get(job.id) &&
         job.actual_completion_date !== null &&
-        (daysFromExpected(job.actual_completion_date) ?? 0) >= settings.unverifiable_after_days,
+        (daysAwaitingCustomer(job) ?? 0) >= settings.unverifiable_after_days,
       can_mark_unverifiable:
         job.status === AWAITING_CUSTOMER &&
         !confirmationByJob.get(job.id) &&
@@ -721,6 +730,7 @@ async function reviewDateRevision(revisionId, { decision, notes, reviewedByUserI
     notes: notes?.trim() || null,
   });
 
+  await require("./notice.service").notifyProvider(revision.expert_id, "SmartLink date change " + decision, "Your request to change the expected completion date to " + revision.requested_date + " was " + decision + ". Open Jobs to see the decision.");
   return updated;
 }
 
@@ -740,6 +750,7 @@ async function listDateRevisionsForJob(jobId) {
 }
 
 module.exports = {
+  daysAwaitingCustomer,
   OPEN_STATUSES,
   AWAITING_CUSTOMER,
   CONFIRMATION_OUTCOMES,

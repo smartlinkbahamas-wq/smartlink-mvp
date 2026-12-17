@@ -5,6 +5,11 @@ const { requireUserAuth } = require("../middleware/user-auth");
 const c = require("../controllers/calendar.controller");
 
 const calendarRouter = express.Router();
+const { createFixedWindowLimiter } = require("../middleware/public-rate-limit");
+const { env } = require("../config/env");
+const bookingLimit = createFixedWindowLimiter({name:"appointment-requests",windowMinutes:env.PUBLIC_RATE_LIMIT_WINDOW_MINUTES,max:env.PUBLIC_RATE_LIMIT_MAX,message:"Please try again later."});
+calendarRouter.get("/times", bookingLimit, asyncHandler(c.availableTimes));
+calendarRouter.post("/requests", bookingLimit, asyncHandler(c.requestTime));
 
 // Literal segments before parameterised ones, so "/bookings" and "/blocks" are
 // not matched as ids.

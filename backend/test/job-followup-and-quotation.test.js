@@ -26,6 +26,7 @@ function from(table) {
   }
   return {
     select() { return this; },
+    order() { return this; },
     limit() { return this; },
     eq(key, value) { filters.push(row => row[key] === value); return this; },
     is(key, value) { return this.eq(key, value); },

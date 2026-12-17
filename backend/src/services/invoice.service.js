@@ -1,10 +1,12 @@
 const { AppError } = require("../utils/app-error");
 const { requireSupabase } = require("../utils/supabase-guard");
-const { calculateDocumentTotals, round2, sumAmounts } = require("../utils/money");
+const { round2, sumAmounts } = require("../utils/money");
 const { createSecureLink, revokeLinksForSubject } = require("./secure-link.service");
 const { recordStageEvent } = require("./pipeline.service");
 const {
   getQuotation,
+  buildTotals,
+  requireVatRegistration,
   loadProvider,
   buildIdentitySnapshot,
   allocateNumber,
@@ -77,17 +79,6 @@ function paymentSummary(invoice, payments = []) {
 function decorate(invoice, payments = []) {
   if (!invoice) return invoice;
   return { ...invoice, payments, ...paymentSummary(invoice, payments) };
-}
-
-function recomputeTotals(payload) {
-  const totals = calculateDocumentTotals({
-    lineItems: payload.lineItems || [],
-    discountPercent: payload.discountPercent || 0,
-    discountAmount: payload.discountAmount || 0,
-    taxRatePercent: payload.taxRatePercent || 0,
-    additionalCosts: payload.additionalCosts || 0,
-  });
-  return totals;
 }
 
 async function loadPayments(invoiceIds) {
@@ -165,6 +156,7 @@ async function createFromQuotation(expertId, quotationId, payload = {}) {
     );
   }
 
+  if (Number(quotation.tax_rate_percent) > 0) requireVatRegistration(await loadProvider(expertId), quotation.tax_rate_percent);
   // One invoice per quotation. A second would double-bill the same agreement.
   const { data: existing } = await supabase
     .from("invoices")
@@ -252,18 +244,28 @@ async function updateInvoice(expertId, invoiceId, payload) {
   }
 
   const update = {
-    terms: payload.terms?.trim() || null,
-    payment_terms: payload.paymentTerms?.trim() || null,
-    payment_instructions: payload.paymentInstructions?.trim() || null,
     due_date: payload.dueDate || existing.due_date,
     deposit_amount: round2(payload.depositAmount ?? existing.deposit_amount),
     updated_at: new Date().toISOString(),
   };
+  for (const [key, column] of Object.entries({
+    terms: "terms", paymentTerms: "payment_terms", paymentInstructions: "payment_instructions",
+  })) {
+    if (payload[key] !== undefined) update[column] = payload[key].trim() || null;
+  }
 
-  // Line items only change if the caller actually sent some; otherwise the
-  // figures copied from the approved quotation stand.
-  if (payload.lineItems) {
-    const totals = recomputeTotals(payload);
+  // A partial update must keep the agreed lines and all unspecified charges.
+  const rate = payload.taxRatePercent ?? existing.tax_rate_percent;
+  if (Number(rate) > 0) requireVatRegistration(await loadProvider(expertId), rate);
+  if (["lineItems", "discountPercent", "discountAmount", "taxRatePercent", "additionalCosts"]
+    .some(key => payload[key] !== undefined)) {
+    const totals = buildTotals({
+      lineItems: payload.lineItems ?? existing.line_items,
+      discountPercent: payload.discountPercent ?? existing.discount_percent,
+      discountAmount: payload.discountAmount ?? existing.discount_amount,
+      taxRatePercent: rate,
+      additionalCosts: payload.additionalCosts ?? existing.additional_costs,
+    });
     Object.assign(update, {
       line_items: totals.lineItems,
       discount_percent: totals.discountPercent,
@@ -287,6 +289,7 @@ async function updateInvoice(expertId, invoiceId, payload) {
   const { data, error } = await supabase
     .from("invoices")
     .update(update)
+    .eq("status", "draft")
     .eq("id", invoiceId)
     .eq("expert_id", expertId)
     .select("*")
@@ -308,6 +311,7 @@ async function sendInvoice(expertId, invoiceId) {
   }
 
   const provider = await loadProvider(expertId);
+  requireVatRegistration(provider, invoice.tax_rate_percent);
 
   const { data, error } = await supabase
     .from("invoices")

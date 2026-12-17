@@ -1565,7 +1565,10 @@ async function getAdminReportsSummary() {
   });
 
   const inquiryToExpert = asRate(leadsReachingAnExpert, leadRows.length);
-  const expertAcceptance = asRate(connectedIntroductions, introductionRows.length);
+  const reported = await supabase.from("suspicious_lead_reports").select("introduction_request_id");
+  if (reported.error) throw new AppError("Could not check reported opportunities.",503);
+  const eligible = require("./lead-trust.service").eligibleOpportunities(introductionRows,reported.data.map(r=>r.introduction_request_id));
+  const expertAcceptance = asRate(connectedIntroductions, eligible.length);
 
   const expertRows = experts.data || [];
   const averageResponseTimeHours =

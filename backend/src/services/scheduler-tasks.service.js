@@ -19,7 +19,7 @@ const BATCH_LIMIT = 50;
 
 function formatDate(value) {
   if (!value) return "soon";
-  const date = new Date(value);
+  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? value + "T12:00:00" : value);
   return Number.isNaN(date.getTime())
     ? "soon"
     : date.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
@@ -141,11 +141,12 @@ async function dailyLeadSummary() {
   if (error) throw new Error(`could not read notification preferences: ${error.message}`);
   if (!preferences || preferences.length === 0) return null;
 
-  const dayAgo = Date.now() - 24 * 60 * 60 * 1000;
+  const through = new Date().toISOString();
+  const dayAgo = Date.parse(through) - 86400000;
   const due = preferences.filter(
     (pref) =>
       !pref.daily_summary_last_sent_at ||
-      new Date(pref.daily_summary_last_sent_at).getTime() < dayAgo,
+      new Date(pref.daily_summary_last_sent_at).getTime() <= dayAgo,
   );
 
   if (due.length === 0) return null;
@@ -177,36 +178,46 @@ async function dailyLeadSummary() {
   const userIdByExpert = new Map((links || []).map((l) => [l.expert_id, l.user_id]));
   const expertsById = new Map((experts || []).map((e) => [e.expert_id, e]));
 
-  // Opportunities from the last 24 hours, for everyone due, in one query.
-  const since = new Date(dayAgo).toISOString();
-  const { data: requests } = await supabase
-    .from("introduction_requests")
-    .select("id, expert_id, status, created_at, lead_id")
-    .in("expert_id", expertIds)
-    .gte("created_at", since);
-
+  // Read half-open intervals from each provider's last successful run. A late
+  // scheduler tick must not lose leads submitted between the two windows.
+  const starts = new Map(due.map(pref => [pref.expert_id,
+    pref.daily_summary_last_sent_at || new Date(dayAgo).toISOString()]));
+  const earliest = new Date(Math.min(...Array.from(starts.values(), Date.parse))).toISOString();
   const byExpert = new Map();
-  for (const request of requests || []) {
-    if (!["submitted", "pending", "more_info"].includes(request.status)) continue;
-    if (!byExpert.has(request.expert_id)) byExpert.set(request.expert_id, []);
-    byExpert.get(request.expert_id).push(request);
+  let cursor;
+  for (;;) {
+    let query = supabase.from("introduction_requests").select("id,expert_id,created_at")
+      .in("expert_id", expertIds).gte("created_at", earliest).lt("created_at", through)
+      .order("id").limit(500);
+    if (cursor) query = query.gt("id", cursor);
+    const {data, error} = await query;
+    if (error) throw error;
+    for (const request of data) {
+      if (Date.parse(request.created_at) < Date.parse(starts.get(request.expert_id))) continue;
+      byExpert.set(request.expert_id, (byExpert.get(request.expert_id) || 0) + 1);
+    }
+    if (data.length < 500) break;
+    cursor = data.at(-1).id;
+  }
+
+  async function advance(expertId) {
+    const {error} = await supabase.from("notification_preferences")
+      .update({ daily_summary_last_sent_at: through }).eq("expert_id", expertId).eq("lead_alerts", "daily_summary");
+    if (error) throw error;
   }
 
   let sent = 0;
   let quiet = 0;
 
   for (const pref of due) {
-    const opportunities = byExpert.get(pref.expert_id) || [];
+    const count = byExpert.get(pref.expert_id) || 0;
 
     // Nothing came in, so nothing is sent -- but the timestamp still moves, or
     // this provider would be re-evaluated every tick for the rest of the day.
     // An empty "you have 0 new leads" email every day is how a summary becomes
     // something people filter out.
-    if (opportunities.length === 0) {
-      await supabase
-        .from("notification_preferences")
-        .update({ daily_summary_last_sent_at: new Date().toISOString() })
-        .eq("expert_id", pref.expert_id);
+    if (!count) {
+      await advance(pref.expert_id);
       quiet += 1;
       continue;
     }
@@ -214,35 +225,22 @@ async function dailyLeadSummary() {
     const expert = expertsById.get(pref.expert_id);
     const to = expert?.business_email || emailByUserId.get(userIdByExpert.get(pref.expert_id));
 
-    if (!to) {
-      await supabase
-        .from("notification_preferences")
-        .update({ daily_summary_last_sent_at: new Date().toISOString() })
-        .eq("expert_id", pref.expert_id);
-      continue;
-    }
-
-    // Written before sending, for the same reason as the expiry marker: a
-    // crash mid-send should cost one summary, not produce a repeating one.
-    await supabase
-      .from("notification_preferences")
-      .update({ daily_summary_last_sent_at: new Date().toISOString() })
-      .eq("expert_id", pref.expert_id);
-
-    const count = opportunities.length;
-    await sendMail({
+    if (!to) continue;
+    const delivery = await sendMail({
       to,
       subject: `${count} new ${count === 1 ? "opportunity" : "opportunities"} on SmartLink`,
-      text: `You have ${count} new ${count === 1 ? "opportunity" : "opportunities"} waiting in your SmartLink dashboard from the past 24 hours. Open your Opportunities page to review them.`,
+      text: `You have ${count} new ${count === 1 ? "opportunity" : "opportunities"} in your daily SmartLink summary. Open your Opportunities page to review them.`,
       html: `
         <p>You have <strong>${count} new ${count === 1 ? "opportunity" : "opportunities"}</strong>
-        from the past 24 hours.</p>
+        in your daily summary.</p>
         <p>Open your Opportunities page to review and respond to them.</p>
         <p style="color:#6B7280;font-size:13px;">You are receiving one summary a day because that
         is your notification setting. You can switch to immediate alerts, or off, under
         Notifications.</p>`,
     });
 
+    if (!delivery.sent) continue;
+    await advance(pref.expert_id);
     sent += 1;
   }
 
@@ -254,28 +252,24 @@ async function dailyLeadSummary() {
 /**
  * Reminds both sides about tomorrow's appointments.
  *
- * One reminder per booking, tracked by reminder_sent_at and cleared when an
- * appointment is moved -- so rescheduling produces a fresh reminder for the
- * new time rather than silence.
- *
- * The marker is written before sending, for the same reason as the others: a
- * failed send costs one reminder, while the reverse order would re-send every
- * hour after a crash.
+ * Mark each recipient separately so a failed send can be retried without
+ * sending a second copy to the other person.
  */
 async function appointmentReminders() {
   const supabase = requireSupabase();
 
   // Tomorrow, in the provider's local terms. Bookings are stored as local date
   // and clock time, so the comparison is a plain date rather than an instant.
-  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const today = require("./appointment-request.service").currentLocalTime().slice(0,10);
+  const tomorrow = new Date(Date.parse(today + "T12:00:00Z") + 86400000).toISOString().slice(0,10);
 
   const { data: bookings, error } = await supabase
     .from("bookings")
-    .select("id, expert_id, customer_name, customer_email, service_name, scheduled_on, starts_at, duration_minutes, status")
-    .in("status", ["pending", "confirmed"])
+    .select("id, expert_id, customer_name, customer_email, service_name, scheduled_on, starts_at, customer_reminded_at, provider_reminded_at, updated_at")
+    .eq("status", "confirmed")
     .eq("scheduled_on", tomorrow)
     .is("reminder_sent_at", null)
-    .limit(BATCH_LIMIT);
+    .order("starts_at");
 
   if (error) {
     // The calendar may not be installed on this environment yet, which is not
@@ -296,37 +290,39 @@ async function appointmentReminders() {
   let providerEmails = 0;
 
   for (const booking of bookings) {
-    await supabase
-      .from("bookings")
-      .update({ reminder_sent_at: new Date().toISOString() })
-      .eq("id", booking.id);
-
+    const sent = {};
+    const now = new Date().toISOString();
     const expert = expertsById.get(booking.expert_id);
     const businessName = expert?.business_name || expert?.name || "your provider";
     const time = String(booking.starts_at).slice(0, 5);
     const service = booking.service_name ? ` for ${booking.service_name}` : "";
 
-    if (booking.customer_email) {
-      await sendMail({
+    if (booking.customer_email && !booking.customer_reminded_at) {
+      const delivery = await sendMail({
         to: booking.customer_email,
         subject: `Reminder: your appointment with ${businessName} tomorrow at ${time}`,
         text: `This is a reminder of your appointment${service} with ${businessName} tomorrow, ${formatDate(booking.scheduled_on)}, at ${time}. If you need to change it, contact them directly.`,
-        html: `<p>This is a reminder of your appointment${service} with <strong>${businessName}</strong>
-               tomorrow, <strong>${formatDate(booking.scheduled_on)}</strong>, at <strong>${time}</strong>.</p>
-               <p style="color:#6B7280;font-size:13px;">If you need to change it, contact ${businessName} directly.</p>`,
       });
-      customerEmails += 1;
+      if (delivery.sent) {
+        sent.customer_reminded_at = now;
+        customerEmails += 1;
+      }
     }
-
-    if (expert?.business_email) {
-      await sendMail({
-        to: expert.business_email,
-        subject: `Tomorrow at ${time}: ${booking.customer_name}`,
-        text: `Reminder: you have ${booking.customer_name}${service} tomorrow, ${formatDate(booking.scheduled_on)}, at ${time}.`,
-        html: `<p>You have <strong>${booking.customer_name}</strong>${service} tomorrow,
-               <strong>${formatDate(booking.scheduled_on)}</strong>, at <strong>${time}</strong>.</p>`,
-      });
-      providerEmails += 1;
+    if (!booking.provider_reminded_at) {
+      const delivered = await require("./notice.service").notifyProvider(booking.expert_id,
+        "Tomorrow at " + time + ": " + booking.customer_name,
+        "Reminder: you have " + booking.customer_name + service + " tomorrow, " + formatDate(booking.scheduled_on) + ", at " + time + ".");
+      if (delivered) {
+        sent.provider_reminded_at = now;
+        providerEmails += 1;
+      }
+    }
+    if ((!booking.customer_email || booking.customer_reminded_at || sent.customer_reminded_at) &&
+        (booking.provider_reminded_at || sent.provider_reminded_at)) sent.reminder_sent_at = now;
+    if (Object.keys(sent).length) {
+      const { error } = await supabase.from("bookings").update(sent)
+        .eq("id", booking.id).eq("status", "confirmed").eq("updated_at", booking.updated_at);
+      if (error) throw error;
     }
   }
 
@@ -438,6 +434,7 @@ function registerAll() {
   // it can be tested without a mail service or a database.
   const { runJobMonitoring } = require("./job-monitoring-runner.service");
   register("job_monitoring", runJobMonitoring);
+  register("job_customer_mail",require("./job-monitoring-runner.service").retryCustomerMail);
   register("provider_followup_surveys", providerFollowupSurveys);
 }
 

@@ -47,9 +47,14 @@ async function findRecentDuplicateLead(leadData) {
 
 async function createLeadSubmission(leadData) {
   const supabase = requireSupabase();
+  leadData.workEmail = await require("./lead-trust.service").requireVerifiedCustomer(
+    leadData.workEmail,
+    leadData.verificationProof,
+  );
 
   if (leadData.assessmentId) {
     const existing = await findLeadByAssessmentId(leadData.assessmentId);
+    if (existing && existing.work_email.toLowerCase() !== leadData.workEmail) throw new AppError("Start a new request.", 409);
     if (existing) {
       return existing;
     }

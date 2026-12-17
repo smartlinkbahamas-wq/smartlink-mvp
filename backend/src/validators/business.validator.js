@@ -114,25 +114,14 @@ const quotationBaseSchema = z.object({
   taxLabel: z.string().trim().max(40).optional().or(z.literal("")),
   additionalCosts: optionalAmount,
   additionalCostsLabel: z.string().trim().max(120).optional().or(z.literal("")),
-  // No mandatory minimum: 1 day is allowed, as is 30. Capped at a year so a
-  // typo cannot produce a quotation valid for a century.
-  validityDays: z.coerce
-    .number()
-    .int("Enter whole days.")
-    .min(1, "Validity must be at least one day.")
-    .max(365, "Validity cannot exceed a year.")
-    .optional(),
+  validityDays: z.coerce.number().positive().max(365).optional(),
   sourceEstimateId: z.string().uuid().optional().nullable(),
   leadId: z.string().uuid().optional().nullable(),
   introductionRequestId: z.string().uuid().optional().nullable(),
 });
 
 const extendValiditySchema = z.object({
-  additionalDays: z.coerce
-    .number()
-    .int("Enter whole days.")
-    .min(1, "Enter at least one day.")
-    .max(365, "Cannot extend by more than a year."),
+  additionalDays: z.coerce.number().positive().max(365),
 });
 
 // --- Customer decision (public) --------------------------------------------
@@ -175,7 +164,7 @@ const invoiceFromQuotationSchema = z.object({
 });
 
 const invoiceUpdateSchema = invoiceFromQuotationSchema.extend({
-  lineItems: z.array(quotationLineSchema).max(200).optional(),
+  lineItems: z.array(quotationLineSchema).min(1).max(200).optional(),
   discountPercent: percent.optional(),
   discountAmount: optionalAmount,
   taxRatePercent: percent.optional(),
@@ -199,6 +188,7 @@ const paymentSchema = z.object({
 // --- Jobs ------------------------------------------------------------------
 
 const manualJobSchema = z.object({
+  introductionRequestId: z.string().uuid().nullish(),
   customerName: z.string().trim().min(1, "Enter the customer's name.").max(200),
   customerEmail: z.string().trim().email().max(320).optional().or(z.literal("")),
   customerPhone: z.string().trim().max(60).optional().or(z.literal("")),
@@ -221,9 +211,7 @@ const jobStatusSchema = z.object({
 
 const jobDateRevisionSchema = z.object({
   requestedDate: isoDate,
-  // Required, and required to be substantive: "a reason" that is one character
-  // is not a reason an administrator can review.
-  reason: z.string().trim().min(5, "Give a reason for the change.").max(1000),
+  reason: z.string().trim().max(1000).optional(),
 });
 
 // --- Business identity (F7) -------------------------------------------------
@@ -256,6 +244,7 @@ module.exports = {
   quickcostSchema,
   quickcostActualsSchema,
   quotationBaseSchema,
+  quotationLineSchema,
   extendValiditySchema,
   customerDecisionSchema,
   invoiceFromQuotationSchema,

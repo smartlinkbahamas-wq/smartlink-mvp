@@ -1655,7 +1655,7 @@ export default function AdminPage() {
                                       <div className="mt-6 rounded-xl border border-[#D9E3F3] bg-[#F8FBFF] p-5 space-y-4">
                                         <h4 className="text-base font-bold text-[#111827]">Custom Packages &amp; Intro Bio Review</h4>
 
-                                        {hasIntro && (
+                                        {hasIntro && intro && (
                                           <div className="rounded-lg border border-[#E2EAF8] bg-white p-4 space-y-2">
                                             <div className="flex items-center justify-between">
                                               <span className="text-sm font-semibold text-[#5D6B85]">Proposed Introduction Bio</span>
@@ -2265,6 +2265,7 @@ export default function AdminPage() {
                             <p className="mt-3 text-xs text-[#62728C]">
                               {report.review_outcome ? `Outcome: ${report.review_outcome}. ` : ""}
                               {report.review_notes || ""}
+                              {report.review_outcome === "Customer restricted" && <button className="ml-2 font-semibold text-blue-700" onClick={() => runAction(() => reviewSuspiciousLeadReport(token, report.id, {status:"actioned", reviewOutcome:"Restriction lifted", reviewNotes:report.review_notes || undefined}), "Restriction lifted for this report.")}>Lift restriction</button>}
                               {report.reviewed_at ? ` (${formatDateTime(report.reviewed_at)})` : ""}
                             </p>
                           ) : (

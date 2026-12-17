@@ -32,7 +32,8 @@ function hashCode(email, code) {
   // Salted with the email so a stolen hash cannot be replayed against a
   // different address, and keyed with a server secret so the table alone is
   // not enough to verify anything.
-  const secret = env.APP_ENCRYPTION_SECRET || env.REVIEW_TOKEN_SECRET || "smartlink-default-secret";
+  const secret = env.APP_ENCRYPTION_SECRET || env.REVIEW_TOKEN_SECRET;
+  if (!secret) throw new AppError("Email verification is not configured.", 503);
   return crypto.createHmac("sha256", secret).update(`${normalizeEmail(email)}:${code}`).digest("hex");
 }
 
@@ -141,46 +142,48 @@ async function confirmEmailVerification(email, code) {
     );
   }
 
-  await supabase
+  const verificationProof = crypto.randomBytes(32).toString("hex");
+  const { data: consumed, error: consumeError } = await supabase
     .from("customer_email_verifications")
-    .update({ consumed_at: new Date().toISOString() })
-    .eq("id", challenge.id);
+    .update({ consumed_at: new Date().toISOString(), proof_hash: hashProof(verificationProof) })
+    .eq("id", challenge.id)
+    .is("consumed_at", null)
+    .select("id")
+    .maybeSingle();
+  if (consumeError || !consumed) throw new AppError("Please request a fresh verification code.", 409);
 
-  return { verified: true, email: normalized };
+  return { verified: true, email: normalized, verificationProof };
 }
 
-/**
- * Has this address been verified recently enough to accept a request?
- *
- * Returns true/false rather than throwing, so the lead path can decide
- * whether to require it.
- */
-async function isEmailVerified(email, withinMinutes = 120) {
+function hashProof(proof) {
+  return crypto.createHash("sha256").update(String(proof)).digest("hex");
+}
+
+async function requireVerifiedCustomer(email, proof) {
   const normalized = normalizeEmail(email);
-  if (!normalized) return false;
-
-  try {
-    const supabase = requireSupabase();
-    const since = new Date(Date.now() - withinMinutes * 60 * 1000).toISOString();
-    const { data, error } = await supabase
-      .from("customer_email_verifications")
-      .select("id")
-      .eq("email", normalized)
-      .not("consumed_at", "is", null)
-      .gte("consumed_at", since)
-      .limit(1)
-      .maybeSingle();
-
-    if (error) return false;
-    return Boolean(data);
-  } catch (_) {
-    return false;
-  }
+  if (!normalized || !proof) throw new AppError("Verify your email before submitting a request.", 403);
+  const supabase = requireSupabase();
+  const { data, error } = await supabase
+    .from("customer_email_verifications")
+    .select("id")
+    .eq("email", normalized)
+    .eq("proof_hash", hashProof(proof))
+    .not("consumed_at", "is", null)
+    .gte("consumed_at", new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString())
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new AppError("Verification service unavailable. Try again shortly.", 503);
+  if (!data) throw new AppError("Verify your email before submitting a request.", 403);
+  const restriction = await supabase.from("customer_restrictions").select("report_id").eq("email", normalized).limit(1);
+  if (restriction.error) throw new AppError("Cannot check request status. Try again shortly.", 503);
+  if (restriction.data.length) throw new AppError("Your requests are on hold. Please contact SmartLink support.", 403);
+  return normalized;
 }
 
-// ---------------------------------------------------------------------------
-// Suspicious lead reporting
-// ---------------------------------------------------------------------------
+function eligibleOpportunities(rows, reportedIds) {
+  const reports = new Set(reportedIds);
+  return rows.filter(row => row.status !== "declined" || !reports.has(row.id));
+}
 
 const SUSPICIOUS_REASONS = [
   "fake_customer",
@@ -362,18 +365,12 @@ async function reviewSuspiciousLeadReport({ reportId, status, reviewOutcome, rev
  * scoring rule rather than a note in the interface.
  */
 async function listReportedOpportunityIds(expertId) {
-  try {
-    const supabase = requireSupabase();
-    const { data, error } = await supabase
-      .from("suspicious_lead_reports")
-      .select("introduction_request_id")
-      .eq("expert_id", expertId);
-
-    if (error) return [];
-    return (data || []).map((row) => row.introduction_request_id).filter(Boolean);
-  } catch (_) {
-    return [];
-  }
+  const { data, error } = await requireSupabase()
+    .from("suspicious_lead_reports")
+    .select("introduction_request_id")
+    .eq("expert_id", expertId);
+  if (error) throw new AppError("Could not check reported leads for this provider.", 503);
+  return (data || []).map(row => row.introduction_request_id).filter(Boolean);
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +413,8 @@ async function setLeadAlertMode(expertId, mode) {
   const { data, error } = await supabase
     .from("notification_preferences")
     .upsert(
-      { expert_id: expertId, lead_alerts: mode, updated_at: new Date().toISOString() },
+      { expert_id: expertId, lead_alerts: mode, updated_at: new Date().toISOString(),
+        ...(mode === "daily_summary" ? {} : { daily_summary_last_sent_at: null }) },
       { onConflict: "expert_id" },
     )
     .select("*")
@@ -441,7 +439,8 @@ module.exports = {
   LEAD_ALERT_MODES,
   startEmailVerification,
   confirmEmailVerification,
-  isEmailVerified,
+  requireVerifiedCustomer,
+  eligibleOpportunities,
   reportSuspiciousLead,
   listSuspiciousLeadReports,
   reviewSuspiciousLeadReport,

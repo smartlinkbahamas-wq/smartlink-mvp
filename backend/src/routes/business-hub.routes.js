@@ -16,6 +16,11 @@ const d = require("../controllers/customer-document.controller");
  */
 
 const businessHubRouter = express.Router();
+const library = require("../controllers/quotation-library.controller");
+businessHubRouter.get("/library", requireUserAuth, asyncHandler(library.library));
+businessHubRouter.post("/library", requireUserAuth, asyncHandler(library.change));
+businessHubRouter.patch("/library/:id", requireUserAuth, asyncHandler(library.change));
+businessHubRouter.delete("/library/:kind/:id", requireUserAuth, asyncHandler(library.change));
 
 // --- QuickCost -------------------------------------------------------------
 businessHubRouter.get("/quickcost", requireUserAuth, asyncHandler(c.listEstimates));

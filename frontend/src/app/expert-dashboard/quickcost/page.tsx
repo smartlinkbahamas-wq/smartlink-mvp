@@ -532,6 +532,7 @@ export default function QuickCostPage() {
                   </p>
                 </div>
                 <div className="flex gap-2">
+                  <button type="button" className="rounded-lg bg-blue-50 px-3 text-sm font-semibold text-blue-700" onClick={()=>router.push("/expert-dashboard/quotations?estimate=" + estimate.id)}>Create quote</button>
                   <button
                     type="button"
                     onClick={() => loadEstimate(estimate)}

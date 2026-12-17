@@ -25,6 +25,8 @@ const jobConfirmationRouter = express.Router();
 // POST for the read too, so the token travels in a header rather than a query
 // string that would be written into the access log.
 jobConfirmationRouter.post("/", confirmationLimit, asyncHandler(c.getJobForConfirmation));
+jobConfirmationRouter.post("/survey", confirmationLimit, asyncHandler(c.submitSurveyOnly));
+jobConfirmationRouter.post("/code", confirmationLimit, asyncHandler(c.resendCompletionCode));
 jobConfirmationRouter.post("/submit", confirmationLimit, asyncHandler(c.submitConfirmation));
 
 const jobMonitoringAdminRouter = express.Router();

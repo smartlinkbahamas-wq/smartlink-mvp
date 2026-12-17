@@ -14,10 +14,11 @@ import {
   X,
 } from "lucide-react";
 
+import { getMyServiceMenu } from "@/lib/backend-api";
 import { getAdminAccessToken, getSessionMe } from "@/lib/admin-session";
 import { canUseExpertSection } from "@/lib/role-guard";
 import {
-  listBookings,
+  listBookings, customerDraft, listJobs, getAvailability,
   createBooking,
   updateBooking,
   updateBookingStatus,
@@ -29,7 +30,7 @@ import {
   setWorkingHours,
 } from "@/lib/business-hub-api";
 import type {
-  AvailabilityBlock,
+  AvailabilityBlock, DayAvailability, Job, ServiceMenuItem,
   Booking,
   BookingConflict,
   BookingStatus,
@@ -37,7 +38,7 @@ import type {
 } from "@/types";
 
 /**
- * Business calendar, phase 1.
+ * Business calendar and appointment requests.
  *
  * Day, week and month views; bookings added by hand including ones from
  * outside SmartLink; blocked dates; working hours.
@@ -105,6 +106,7 @@ function formatMonth(key: string) {
 
 const EMPTY_FORM = {
   id: null as string | null,
+  serviceMenuItemId:"", introductionRequestId: undefined as string | undefined,
   customerName: "",
   customerEmail: "",
   customerPhone: "",
@@ -116,11 +118,30 @@ const EMPTY_FORM = {
   notes: "",
 };
 
+function bahamasNow() {
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "America/Nassau", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date());
+}
+
 export default function CalendarPage() {
   const router = useRouter();
   const [view, setView] = useState<"day" | "week" | "month">("week");
-  const [anchor, setAnchor] = useState(() => toKey(new Date()));
+  const [anchor, setAnchor] = useState(() => bahamasNow().slice(0, 10));
 
+  useEffect(() => {
+    const day = new URLSearchParams(window.location.search).get("day");
+    if (day && /^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(fromKey(day).getTime())) {
+      setAnchor(day);
+      setView("day");
+    }
+  }, []);
+  const [jobs,setJobs]=useState<Job[]>([]);
+  const [menu,setMenu]=useState<ServiceMenuItem[]>([]);
+  const [pending, setPending] = useState<Booking[]>([]);
+  const [duration, setDuration] = useState(60);
+  const [availability, setAvailability] = useState<DayAvailability | null>(null);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [blocks, setBlocks] = useState<AvailabilityBlock[]>([]);
   const [hours, setHours] = useState<WorkingHoursDay[]>([]);
@@ -157,17 +178,18 @@ export default function CalendarPage() {
     return { from, to };
   }, [view, anchor]);
 
-  const reload = useCallback(
-    async (token: string) => {
-      const [b, bl] = await Promise.all([
-        listBookings(token, range.from, range.to),
-        listBlocks(token, range.from, range.to),
-      ]);
-      setBookings(b);
-      setBlocks(bl);
-    },
-    [range.from, range.to],
-  );
+  const reload = useCallback(async (token: string, active: () => boolean = () => true) => {
+    const [rows, periods, upcoming, requests, workingHours] = await Promise.all([
+      listBookings(token, range.from, range.to), listBlocks(token, range.from, range.to),
+      listJobs(token), listBookings(token, undefined, undefined, "pending"), getWorkingHours(token),
+    ]);
+    if (!active()) return;
+    setBookings(rows);
+    setJobs(upcoming);
+    setBlocks(periods);
+    setHours(workingHours);
+    setPending(requests.filter(row => row.source === "smartlink"));
+  }, [range.from, range.to]);
 
   useEffect(() => {
     let active = true;
@@ -185,15 +207,7 @@ export default function CalendarPage() {
           return;
         }
 
-        const [b, bl, h] = await Promise.all([
-          listBookings(token, range.from, range.to),
-          listBlocks(token, range.from, range.to),
-          getWorkingHours(token),
-        ]);
-        if (!active) return;
-        setBookings(b);
-        setBlocks(bl);
-        setHours(h);
+        await reload(token, () => active);
       } catch (err) {
         if (active) setError(err instanceof Error ? err.message : "Could not load your calendar.");
       } finally {
@@ -204,8 +218,40 @@ export default function CalendarPage() {
     return () => {
       active = false;
     };
-  }, [router, range.from, range.to]);
+  }, [router, reload]);
 
+  useEffect(() => {
+    const token = getAdminAccessToken();
+    setAvailability(null);
+    if (view !== "day" || !token || loading) return;
+    let active = true;
+    getAvailability(token, anchor, duration)
+      .then(day => { if (active) setAvailability(day); })
+      .catch(() => { if (active) setError("Could not load available times."); });
+    return () => { active = false; };
+  }, [anchor, view, duration, bookings, hours, blocks, loading]);
+
+  const now = bahamasNow();
+  const freeSlots = availability?.date === anchor
+    ? availability.slots.filter(slot => slot.available && anchor + " " + slot.startsAt > now) : [];
+  function showDay(date: string) {
+    setAnchor(date);
+    setView("day");
+  }
+
+  useEffect(()=>{
+    const token=getAdminAccessToken();
+    if (!token) return;
+    let active=true;
+    Promise.all([getMyServiceMenu(token),customerDraft(token)]).then(([services,draft])=>{
+      if (!active) return;
+      setMenu(services.data.items.filter(item=>item.is_active));
+      if (draft) { setForm({...EMPTY_FORM,...draft,scheduledOn:bahamasNow().slice(0, 10)}); setEditorOpen(true); }
+    }).catch(err=>{if(active)setError(err.message);});
+    return ()=>{active=false;};
+  },[]);
+  const dueJobs=jobs.filter(job=>job.expected_completion_date && job.expected_completion_date>=range.from && job.expected_completion_date<=range.to
+    && ["awarded","scheduled","in_progress","delayed"].includes(job.status) && !bookings.some(b=>b.job_id===job.id));
   function requireToken() {
     const token = getAdminAccessToken();
     if (!token) {
@@ -244,8 +290,9 @@ export default function CalendarPage() {
     return map;
   }, [hours]);
 
-  function openNew(date?: string) {
-    setForm({ ...EMPTY_FORM, scheduledOn: date || anchor });
+  function openNew(date?: string, start?: string) {
+    setForm({ ...EMPTY_FORM, scheduledOn: date || anchor,
+      ...(start ? { startsAt: start, durationMinutes: String(duration) } : {}) });
     setFormError("");
     setConflicts([]);
     setEditorOpen(true);
@@ -254,6 +301,7 @@ export default function CalendarPage() {
   function openEdit(booking: Booking) {
     setForm({
       id: booking.id,
+      serviceMenuItemId:booking.service_menu_item_id || "",introductionRequestId:booking.introduction_request_id || undefined,
       customerName: booking.customer_name,
       customerEmail: booking.customer_email || "",
       customerPhone: booking.customer_phone || "",
@@ -280,6 +328,7 @@ export default function CalendarPage() {
       customerName: form.customerName.trim(),
       customerEmail: form.customerEmail.trim() || undefined,
       customerPhone: form.customerPhone.trim() || undefined,
+      serviceMenuItemId:form.serviceMenuItemId || undefined, introductionRequestId:form.introductionRequestId,
       serviceName: form.serviceName.trim() || undefined,
       scheduledOn: form.scheduledOn,
       startsAt: form.startsAt,
@@ -431,7 +480,7 @@ export default function CalendarPage() {
     return (
       <button
         type="button"
-        onClick={() => openEdit(booking)}
+        onClick={() => booking.source === "smartlink" ? showDay(booking.scheduled_on) : openEdit(booking)}
         className={`w-full truncate rounded border px-1.5 py-1 text-left text-xs ${STATUS_STYLES[booking.status]}`}
         title={`${String(booking.starts_at).slice(0, 5)}–${booking.ends_at} · ${booking.customer_name}${booking.service_name ? ` · ${booking.service_name}` : ""}`}
       >
@@ -509,7 +558,7 @@ export default function CalendarPage() {
           </button>
           <button
             type="button"
-            onClick={() => setAnchor(toKey(new Date()))}
+            onClick={() => setAnchor(bahamasNow().slice(0, 10))}
             className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700"
           >
             Today
@@ -545,6 +594,24 @@ export default function CalendarPage() {
         </div>
       </div>
 
+      {pending.length > 0 && (
+        <section className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100">
+          <h2 className="font-semibold">Appointment requests ({pending.length})</h2>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {pending.map(row => (
+              <button key={row.id} type="button" onClick={() => showDay(row.scheduled_on)}
+                className="rounded-lg border border-amber-300 px-3 py-2 text-left text-sm hover:underline">
+                {row.customer_name} · {row.service_name} · {row.scheduled_on} at {row.starts_at.slice(0, 5)}
+                {row.scheduled_on + " " + row.starts_at.slice(0, 5) <= now ? " · Past time" : " · Review"}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+      {dueJobs.length > 0 && <section className="rounded-xl border bg-white p-4 dark:bg-gray-800">
+        <h2 className="font-semibold">Jobs due in this view</h2>
+        {dueJobs.map(job=><button type="button" className="mr-3 mt-2 rounded-lg bg-indigo-50 px-3 py-2 text-sm text-indigo-900" key={job.id} onClick={()=>router.push("/expert-dashboard/jobs")}>{job.expected_completion_date} · {job.job_name} · {job.customer_name}</button>)}
+      </section>}
       {view === "day" ? (
         <div className="rounded-xl border border-gray-100 bg-white p-5 dark:border-gray-700 dark:bg-gray-800">
           {blockedDates.has(anchor) ? (
@@ -558,6 +625,21 @@ export default function CalendarPage() {
             </p>
           ) : null}
 
+          <section className="mb-5 border-b border-gray-200 pb-4 dark:border-gray-700">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold">Available times <span className="text-xs font-normal text-gray-500">Bahamas time</span></h2>
+              <select aria-label="Available appointment duration" className="rounded-lg border bg-transparent px-2 py-1.5 text-sm" value={duration} onChange={e => setDuration(Number(e.target.value))}>
+                {[15, 30, 45, 60, 90, 120].map(minutes => <option key={minutes} value={minutes}>{minutes} minutes</option>)}
+              </select>
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2 text-sm" aria-live="polite">
+              {freeSlots.map(slot => <button key={slot.startsAt} type="button" onClick={() => openNew(anchor, slot.startsAt)}
+                className="rounded-lg border border-blue-200 px-3 py-2 text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950">
+                {slot.startsAt}–{slot.endsAt}
+              </button>)}
+              {!freeSlots.length && (availability ? "No open times for this duration." : !error && "Checking times…")}
+            </div>
+          </section>
           {(bookingsByDate.get(anchor) || []).length === 0 ? (
             <p className="py-8 text-center text-sm text-gray-500">Nothing booked.</p>
           ) : (
@@ -579,7 +661,13 @@ export default function CalendarPage() {
                     <span className={`rounded border px-2 py-0.5 text-xs font-medium ${STATUS_STYLES[booking.status]}`}>
                       {booking.status}
                     </span>
-                    <label className="sr-only" htmlFor={`st-${booking.id}`}>Change status</label>
+                    {booking.source === "smartlink" && booking.status === "pending" && <>
+                      {booking.scheduled_on + " " + booking.starts_at.slice(0, 5) > now
+                        ? <button disabled={!!busyId} className="rounded-lg bg-blue-600 px-3 py-2 text-sm text-white" onClick={() => handleStatus(booking, "confirmed")}>Confirm</button>
+                        : <span className="text-xs">Time passed. Decline and arrange another time.</span>}
+                      <button disabled={!!busyId} className="text-sm text-red-600" onClick={()=>handleStatus(booking,"cancelled")}>Decline</button>
+                    </>}
+                    {(booking.source === "manual" || booking.status === "confirmed") && <><label className="sr-only" htmlFor={`st-${booking.id}`}>Change status</label>
                     <select
                       id={`st-${booking.id}`}
                       value=""
@@ -589,15 +677,15 @@ export default function CalendarPage() {
                     >
                       <option value="">Change…</option>
                       {(["pending", "confirmed", "completed", "cancelled"] as const)
-                        .filter((s) => s !== booking.status)
+                        .filter((s) => s !== booking.status && (booking.source === "manual" || s !== "pending"))
                         .map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
-                    <button type="button" onClick={() => openEdit(booking)} className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
+                    </select></>}
+                    {booking.source === "manual" && <><button type="button" onClick={() => openEdit(booking)} className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-700">
                       Edit
                     </button>
                     <button type="button" onClick={() => handleDelete(booking)} disabled={busyId === booking.id} className="rounded-lg p-2 text-gray-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-900/20" aria-label={`Remove booking for ${booking.customer_name}`}>
                       <Trash2 className="h-4 w-4" />
-                    </button>
+                    </button></>}
                   </div>
                 </li>
               ))}
@@ -615,7 +703,7 @@ export default function CalendarPage() {
             {days.map((key) => {
               const date = fromKey(key);
               const inMonth = view === "week" || date.getMonth() === fromKey(anchor).getMonth();
-              const isToday = key === toKey(new Date());
+              const isToday = key === bahamasNow().slice(0, 10);
               const dayBookings = bookingsByDate.get(key) || [];
               const isBlocked = blockedDates.has(key);
               const isOpen = openHoursByWeekday.get(date.getDay())?.is_open;
@@ -653,6 +741,7 @@ export default function CalendarPage() {
                     </button>
                   </div>
                   <div className="space-y-1">
+                    {dueJobs.filter(job=>job.expected_completion_date===key).map(job=><div key={job.id} className="truncate rounded bg-indigo-50 p-1 text-xs text-indigo-900">Due · {job.job_name}</div>)}
                     {dayBookings.slice(0, 3).map((booking) => (
                       <BookingChip key={booking.id} booking={booking} />
                     ))}
@@ -739,6 +828,11 @@ export default function CalendarPage() {
                   <input id="bk-name" value={form.customerName} onChange={(e) => setForm({ ...form, customerName: e.target.value })} className={inputClass} />
                 </div>
                 <div>
+                  {menu.length>0 && <select aria-label="Choose a saved service" className={inputClass} value={form.serviceMenuItemId} onChange={e=>{
+                    const item=menu.find(s=>s.id===e.target.value);
+                    setForm({...form,serviceMenuItemId:item?.id || "",serviceName:item?.name || "",durationMinutes:String(item?.duration_minutes || 60)});
+                  }}><option value="">Custom service</option>{menu.map(item=><option key={item.id} value={item.id}>{item.name} · {item.duration_minutes || 60} min</option>)}</select>}
+                  {menu.find(s=>s.id===form.serviceMenuItemId)?.additional_charges.map(extra=><button key={extra.label} type="button" className="mr-2 text-sm text-blue-700" onClick={()=>setForm({...form,notes:(form.notes+"\n"+extra.label+" +$"+extra.amount).trim()})}>+ {extra.label} (${extra.amount})</button>)}
                   <label htmlFor="bk-service" className={labelClass}>Service <span className="font-normal text-gray-500">(optional)</span></label>
                   <input id="bk-service" value={form.serviceName} onChange={(e) => setForm({ ...form, serviceName: e.target.value })} placeholder="Haircut" className={inputClass} />
                 </div>

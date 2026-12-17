@@ -4,14 +4,7 @@ const { AppError } = require("../utils/app-error");
 const { resolveExpertIdForUser } = require("../utils/expert-identity");
 const calendar = require("../services/calendar.service");
 
-/**
- * Business calendar, provider-facing.
- *
- * Phase 1 only: the provider manages their own diary. There is no public
- * availability endpoint yet -- that is phase 2, and it must never expose other
- * customers' booking details, which is why getAvailability returns free/busy
- * slots rather than the bookings themselves.
- */
+const appointments = require("../services/appointment-request.service");
 
 const isoDate = z
   .string()
@@ -55,6 +48,7 @@ const blockSchema = z.object({
 });
 
 const bookingSchema = z.object({
+  introductionRequestId: z.string().uuid().nullish(),
   customerId: z.string().uuid().optional().nullable(),
   customerName: z.string().trim().min(1, "Enter the customer's name.").max(200),
   customerEmail: z.string().trim().email("Enter a valid email address.").max(320).optional().or(z.literal("")),
@@ -170,15 +164,28 @@ async function deleteBooking(req, res) {
 
 async function getAvailability(req, res) {
   const expertId = await resolveExpertIdForUser(req.user?.userId);
-  const date = String(req.query?.date || new Date().toISOString().slice(0, 10));
+  const minutes = z.coerce.number().int().min(1).max(1440).optional();
+  const query = parse(z.object({date: z.iso.date().optional(), slot: minutes, duration: minutes}), req.query, "Choose a valid date and duration.");
+  const date = query.date || appointments.currentLocalTime().slice(0, 10);
   const availability = await calendar.getAvailability(expertId, date, {
-    slotMinutes: req.query?.slot ? Number(req.query.slot) : 30,
-    durationMinutes: req.query?.duration ? Number(req.query.duration) : null,
+    slotMinutes: query.slot ?? 30, durationMinutes: query.duration,
   });
   return res.json({ success: true, data: availability });
 }
 
+const serviceQuery = z.object({expertId:z.string().trim().min(1).max(200),serviceId:z.string().uuid(),date:z.iso.date()});
+async function availableTimes(req,res) {
+  const query = parse(serviceQuery,req.query,"Choose a service and date.");
+  const {slots} = await appointments.availableService(query);
+  res.set("Cache-Control","no-store").json({data:{slots}});
+}
+async function requestTime(req,res) {
+  const input = parse(serviceQuery.extend({email:z.string().trim().email(),verificationProof:z.string().length(64),
+    startsAt:clockTime,assessmentId:z.string().trim().min(1).max(200)}),req.body,"Verify your email and choose an appointment time.");
+  res.status(201).json({data:await appointments.requestAppointment(input)});
+}
 module.exports = {
+  availableTimes,requestTime,
   getWorkingHours,
   setWorkingHours,
   listBlocks,

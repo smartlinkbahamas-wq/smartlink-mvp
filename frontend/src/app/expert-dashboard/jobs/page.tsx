@@ -7,7 +7,7 @@ import { Briefcase, CalendarClock, Loader2, MessageSquareQuote, Plus, TriangleAl
 import { getAdminAccessToken, getSessionMe } from "@/lib/admin-session";
 import { canUseExpertSection } from "@/lib/role-guard";
 import {
-  listJobs,
+  listJobs, customerDraft,
   createManualJob,
   updateJobStatus,
   reviseJobDate,
@@ -74,6 +74,7 @@ export default function JobsPage() {
   const [notice, setNotice] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const [introId, setIntroId] = useState<string>();
   const [addOpen, setAddOpen] = useState(false);
   const [form, setForm] = useState({
     customerName: "",
@@ -113,6 +114,12 @@ export default function JobsPage() {
         }
         const rows = await listJobs(token);
         if (active) setJobs(rows);
+        const draft = await customerDraft(token);
+        if (active && draft) {
+          setIntroId(draft.introductionRequestId);
+          setForm(current=>({...current,...draft}));
+          setAddOpen(true);
+        }
 
         // Secondary, in its own try/catch: the jobs list must still render if
         // the surveys table is not installed on this environment.
@@ -184,9 +191,9 @@ export default function JobsPage() {
     );
     if (!requestedDate) return;
 
-    const reason = window.prompt(
+    const reason = job.work_started ? window.prompt(
       "Why is the date changing? (material delays, additional customer requirements, changes to agreed work)",
-    );
+    ) : "Rescheduled before work began";
     if (!reason) return;
 
     return run(job.id, async () => {
@@ -245,6 +252,7 @@ export default function JobsPage() {
     try {
       const job = await createManualJob(
         {
+          introductionRequestId: introId,
           customerName: form.customerName.trim(),
           customerEmail: form.customerEmail.trim() || undefined,
           customerPhone: form.customerPhone.trim() || undefined,
@@ -257,6 +265,7 @@ export default function JobsPage() {
       );
       setJobs((rows) => [job, ...rows]);
       setNotice(`${job.reference} added.`);
+      setIntroId(undefined);
       setAddOpen(false);
       setForm({
         customerName: "",

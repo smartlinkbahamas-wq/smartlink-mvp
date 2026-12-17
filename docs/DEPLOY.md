@@ -5,6 +5,38 @@
 
 ---
 
+## Phase 1 and 2 rollout
+
+For an existing installation with the Business Hub modules installed, back up the database and apply [install_phase_1_2.sql](../backend/sql/install_phase_1_2.sql) in Supabase SQL Editor before restarting the new backend. Deploy the frontend and backend together. This migration can be rerun. It leaves VPS file storage unchanged.
+
+- Confirm the API uses the server-only `SUPABASE_SERVICE_ROLE_KEY`. The migration revokes direct browser access to private tables and appointment functions. Check any independent integrations that rely on anonymous or authenticated table access.
+- Review prior actioned reports with the outcome “Customer restricted”. The migration activates those restrictions. It also backfills the work-start history and requires at least two telephone attempts.
+- Set `APP_ENCRYPTION_SECRET`, `REVIEW_TOKEN_SECRET`, `FRONTEND_BASE_URL`, SMTP settings and `JOB_MONITORING_ADMIN_EMAIL` privately. Keep the existing signing secrets so outstanding links remain valid.
+- Enable `SCHEDULER_ENABLED`. Check `/api/health/scheduler` for `daily_lead_summary`, `appointment_reminders`, `job_monitoring` and the new `job_customer_mail` retry task. Verify mail with a test inbox before inviting customers.
+- For model suggestions, configure `GROQ_API_KEY` or set `AI_PROVIDER=gemini` with `GEMINI_API_KEY`. Check `/api/health/ai`. Without a key, the questionnaire and limited keyword suggestions remain available.
+
+For a fresh database, use the SQL files in `backend/sql` in this order. Skip already installed prerequisite modules on an existing database.
+
+    supabase_schema
+    install_business_foundations
+    install_pipeline_stage_events
+    install_lead_trust
+    install_quickcost
+    install_quotations
+    install_invoices
+    install_jobs
+    install_scheduler
+    install_service_menu
+    install_customers
+    install_calendar
+    install_job_monitoring
+    install_surveys
+    install_support
+    install_improvement
+    install_phase_1_2
+
+Run `node --test backend/test/*.test.js` from the repository root. Use a disposable PostgreSQL database for `backend/test/phase-1-2.sql`, which rolls back its fixtures. For browser checks, start a production build on port 3629 and run `python3 frontend/test/phase-1-2.py` with Playwright and Chromium installed. The browser checks mock API responses.
+
 ## Full deploy — both sides
 
 ```bash

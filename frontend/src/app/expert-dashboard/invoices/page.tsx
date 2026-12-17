@@ -8,6 +8,8 @@ import { getAdminAccessToken, getSessionMe } from "@/lib/admin-session";
 import { canUseExpertSection } from "@/lib/role-guard";
 import {
   listInvoices,
+  updateInvoice,
+  quoteLibrary,
   sendInvoice,
   cancelInvoice,
   recordPayment,
@@ -45,6 +47,8 @@ function formatDate(value: string | null) {
 
 export default function InvoicesPage() {
   const router = useRouter();
+  const [editing, setEditing] = useState<string | null>(null);
+  const [vatEligible, setVatEligible] = useState(false);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -108,6 +112,36 @@ export default function InvoicesPage() {
     } finally {
       setBusyId(null);
     }
+  }
+
+  function editDraft(invoice: Invoice) {
+    return run(invoice.id, async () => {
+      const token = requireToken();
+      if (!token) return;
+      setVatEligible((await quoteLibrary(token)).vatEligible);
+      setEditing(invoice.id);
+    });
+  }
+
+  function saveDraft(event: React.FormEvent<HTMLFormElement>, invoice: Invoice) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    return run(invoice.id, async () => {
+      const token = requireToken();
+      if (!token) return;
+      const updated = await updateInvoice(invoice.id, {
+        dueDate: String(fields.get("dueDate") || "") || undefined,
+        paymentTerms: String(fields.get("paymentTerms") || ""),
+        paymentInstructions: String(fields.get("paymentInstructions") || ""),
+        depositAmount: Number(fields.get("depositAmount")),
+        discountPercent: Number(fields.get("discountPercent")),
+        taxRatePercent: vatEligible ? Number(fields.get("taxRatePercent")) : 0,
+        additionalCosts: Number(fields.get("additionalCosts")),
+      }, token);
+      setInvoices(rows => rows.map(row => row.id === updated.id ? updated : row));
+      setEditing(null);
+      setNotice(updated.reference + " saved. Review the total before sending.");
+    });
   }
 
   const handleSend = (invoice: Invoice) =>
@@ -286,6 +320,33 @@ export default function InvoicesPage() {
                   </div>
                 </div>
 
+                {editing === invoice.id && invoice.status === "draft" && (
+                  <form className="mt-4 space-y-4 border-t pt-4 text-sm" onSubmit={event => saveDraft(event, invoice)}>
+                    <div>
+                      {invoice.line_items.map((line, i) => (
+                        <div key={i} className="flex justify-between gap-3 py-1">
+                          <span>{line.label}</span>
+                          <span>{line.informational ? line.value : formatMoney(line.lineTotal ?? 0, invoice.currency)}</span>
+                        </div>
+                      ))}
+                      <div className="mt-1 flex justify-between border-t pt-2 font-semibold"><span>Subtotal</span>{formatMoney(invoice.subtotal, invoice.currency)}</div>
+                      {!!invoice.discount_amount && <p>Fixed discount from quotation {formatMoney(invoice.discount_amount, invoice.currency)}</p>}
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label>Discount (%)<input type="number" name="discountPercent" min="0" max="100" step="0.01" defaultValue={invoice.discount_percent} className={inputClass}/></label>
+                      <label>Tax rate (%)<input type="number" name="taxRatePercent" min="0" max="100" step="0.01" disabled={!vatEligible} defaultValue={vatEligible ? invoice.tax_rate_percent : 0} className={inputClass}/>
+                        {!vatEligible && <span className="text-xs">VAT registration required. Saving sets tax to zero.</span>}
+                      </label>
+                      <label>{invoice.additional_costs_label || "Shipping / additional costs"}<input type="number" name="additionalCosts" min="0" step="0.01" defaultValue={invoice.additional_costs} className={inputClass}/></label>
+                      <label>Deposit<input type="number" name="depositAmount" min="0" step="0.01" defaultValue={invoice.deposit_amount} className={inputClass}/></label>
+                      <label>Due date<input type="date" name="dueDate" defaultValue={invoice.due_date ?? ""} className={inputClass}/></label>
+                      <label>Payment terms<input name="paymentTerms" maxLength={300} defaultValue={invoice.payment_terms ?? ""} className={inputClass}/></label>
+                    </div>
+                    <label className="block">Payment instructions<textarea name="paymentInstructions" maxLength={2000} defaultValue={invoice.payment_instructions ?? ""} className={inputClass}/></label>
+                    <button disabled={busy} className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white">Save draft</button>
+                    <button type="button" className="ml-3 underline" onClick={() => setEditing(null)}>Discard changes</button>
+                  </form>
+                )}
                 {invoice.payments?.length > 0 ? (
                   <div className="mt-3 rounded-lg bg-gray-50 p-3 dark:bg-gray-700/40">
                     <p className="text-xs font-semibold uppercase text-gray-500">Payments received</p>
@@ -318,10 +379,13 @@ export default function InvoicesPage() {
                 <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-gray-100 pt-4 dark:border-gray-700">
                   {!cancelled ? (
                     <>
+                      {invoice.status === "draft" && editing !== invoice.id && (
+                        <button type="button" disabled={busy} onClick={() => editDraft(invoice)} className="rounded-lg border px-3 py-1.5 text-sm font-medium">Edit draft</button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleSend(invoice)}
-                        disabled={busy}
+                        disabled={busy || editing === invoice.id}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                       >
                         {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}

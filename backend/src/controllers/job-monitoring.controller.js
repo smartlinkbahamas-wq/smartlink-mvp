@@ -4,6 +4,7 @@ const { AppError } = require("../utils/app-error");
 const monitoring = require("../services/job-monitoring.service");
 const {
   resolveSecureLink,
+  issueLinkCode, verifyLinkCode,
   consumeSecureLink,
   contextFromRequest,
 } = require("../services/secure-link.service");
@@ -26,6 +27,7 @@ const rating = z.coerce.number().int().min(1).max(5);
  * with no rating is still worth far more than no confirmation at all.
  */
 const confirmationSchema = z.object({
+  code: z.string().trim().regex(/^\d{6}$/),
   outcome: z.enum([
     "completed_satisfactorily",
     "completed_with_concerns",
@@ -65,7 +67,7 @@ const settingsSchema = z.object({
   admin_notify_days_after: z.coerce.number().int().min(0).max(90).optional(),
   escalation_days_after: z.coerce.number().int().min(0).max(120).optional(),
   unverifiable_after_days: z.coerce.number().int().min(1).max(90).optional(),
-  required_phone_attempts: z.coerce.number().int().min(1).max(10).optional(),
+  required_phone_attempts: z.coerce.number().int().min(2).max(10).optional(),
   send_extra_reminder_before_calls: z.boolean().optional(),
 });
 
@@ -93,8 +95,9 @@ function tokenFromRequest(req) {
 
 /** What the customer sees before answering. Nothing about cost or margin. */
 async function getJobForConfirmation(req, res) {
+  const surveyOnly = req.body?.surveyOnly === true;
   const link = await resolveSecureLink(tokenFromRequest(req), {
-    purpose: "completion_confirmation",
+    purpose: surveyOnly ? "survey" : "completion_confirmation",
     context: contextFromRequest(req),
   });
 
@@ -115,7 +118,7 @@ async function getJobForConfirmation(req, res) {
     .eq("expert_id", job.expert_id)
     .maybeSingle();
 
-  const existing = await monitoring.getConfirmation(job.id);
+  const existing = surveyOnly ? await require("../services/survey.service").getCustomerSurvey(job.id) : await monitoring.getConfirmation(job.id);
 
   return res.json({
     success: true,
@@ -134,6 +137,27 @@ async function getJobForConfirmation(req, res) {
   });
 }
 
+async function submitSurveyOnly(req,res) {
+  const payload = parse(confirmationSchema.omit({code:true,outcome:true,supportRequested:true}).extend({overallRating:rating}),req.body,"Select a rating.");
+  const context = contextFromRequest(req);
+  const link = await resolveSecureLink(tokenFromRequest(req),{purpose:"survey",context});
+  const {data:job} = await requireSupabase().from("jobs").select("expert_id,lead_id").eq("id",link.subject_id).maybeSingle();
+  if (!job) throw new AppError("Job unavailable.",404);
+  const surveys = require("../services/survey.service");
+  if (await surveys.getCustomerSurvey(link.subject_id)) throw new AppError("This survey was already submitted.",409);
+  await surveys.submitCustomerSurvey(link.subject_id,payload,{expertId:job.expert_id,leadId:job.lead_id});
+  await consumeSecureLink(link.id,{detail:"survey",context});
+  res.json({success:true,message:"Your feedback was recorded. Use the completion link in your email to confirm the job separately."});
+}
+
+async function resendCompletionCode(req, res) {
+  const link = await resolveSecureLink(tokenFromRequest(req), {purpose: "completion_confirmation", context: contextFromRequest(req)});
+  const {code, expiresMinutes} = await issueLinkCode(link.id);
+  const delivery = await require("../services/mail.service").sendVerificationCodeEmail({to: link.recipient_email, code, expiresMinutes});
+  if (!delivery.sent) throw new AppError("Could not deliver a code. Try again later.", 503);
+  return res.json({success: true});
+}
+
 async function submitConfirmation(req, res) {
   const payload = parse(confirmationSchema, req.body, "Choose one of the four options.");
   const context = contextFromRequest(req);
@@ -143,6 +167,7 @@ async function submitConfirmation(req, res) {
     context,
   });
 
+  await verifyLinkCode(link.id, payload.code, context);
   // Recorded before the link is consumed, so a failure part-way leaves the
   // customer able to try again rather than holding a spent link.
   const result = await monitoring.recordConfirmation(link.subject_id, {
@@ -353,6 +378,7 @@ async function patchDateRevision(req, res) {
 }
 
 module.exports = {
+  submitSurveyOnly, resendCompletionCode,
   getJobForConfirmation,
   submitConfirmation,
   getJobsNeedingAttention,

@@ -316,12 +316,35 @@ async function callProvider(instruction, responseSchema) {
  * with their text intact. A dead end here loses the lead entirely, which costs
  * far more than a missed convenience.
  */
+// Match only an unambiguous trade already present in this questionnaire. Leave
+// price, urgency and location for the customer to avoid silently guessing.
+function localSuggestion(description, catalogue, reason) {
+  const trades = [
+    [/electric|flicker|sockets?|outlets?|circuit breaker|wiring/i,/electri/i],
+    [/plumb|burst pipe|leaking tap|clogged drain/i,/plumb/i],
+    [/florist|bouquets?|flower arrangement/i,/florist|floral/i],
+    [/makeup|make-up|bridal glam/i,/makeup|make-up/i],
+    [/catering|caterer/i,/cater|food vendor/i],
+    [/photograph|photo shoot/i,/photo/i],
+    [/haircut|barber/i,/barber|haircut/i],
+  ].filter(([pattern])=>pattern.test(description));
+  if (trades.length === 1) {
+    const matches = catalogue.categories.filter(c=>trades[0][1].test(c.label));
+    const category = matches.find(c=>c.label.toLowerCase().includes("personal")) || matches[0];
+    const audience = category && catalogue.audiences.find(a=>category.label.toLowerCase().endsWith("("+a.label.toLowerCase()+")"));
+    if (audience) {
+      const {validated} = validateSuggestion({audience:audience.id,category:category.id},catalogue);
+      return {ok:true,suggestion:validated,dropped:[],source:"local"};
+    }
+  }
+  return {ok:false,reason};
+}
 async function suggestFromDescription(description, catalogue) {
   if (!isConfigured()) {
-    return { ok: false, reason: "not_configured" };
+    return localSuggestion(description,catalogue,"not_configured");
   }
   if (remainingToday() <= 0) {
-    return { ok: false, reason: "daily_limit_reached" };
+    return localSuggestion(description,catalogue,"daily_limit_reached");
   }
 
   const { instruction, responseSchema } = buildRequest(description, catalogue);
@@ -353,7 +376,7 @@ async function suggestFromDescription(description, catalogue) {
     // The customer's text is NEVER logged. People type legal, debt and medical
     // circumstances into this box.
     console.warn(`[ai-intake] suggestion failed: ${reason}`);
-    return { ok: false, reason };
+    return localSuggestion(description,catalogue,reason);
   }
 }
 
@@ -371,6 +394,7 @@ function getStatus() {
 }
 
 module.exports = {
+  localSuggestion,
   activeProvider,
   activeModel,
   isConfigured,

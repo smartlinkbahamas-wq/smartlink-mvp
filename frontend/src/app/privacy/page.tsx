@@ -13,7 +13,7 @@ const sections = [
   },
   {
     title: "Describe What You Need (AI Assistance)",
-    body: "If you choose to describe what you need in your own words instead of answering the questions, the text you write is sent to an external AI service (Google Gemini) so it can suggest answers for you. You always review and confirm those suggestions before anything is submitted, and the questionnaire remains available if you would rather not use this option. What you write is also shared with the service providers we match you with, so that they understand your request. Please leave out anything you would prefer not to share.",
+    body: "If you choose to describe what you need in your own words instead of answering the questions, the text you write may be sent to our configured AI service (Groq or Google Gemini) so it can suggest answers for you. You always review and confirm those suggestions before anything is submitted, and the questionnaire remains available if you would rather not use this option. What you write is also shared with the service providers we match you with, so that they understand your request. Please leave out anything you would prefer not to share.",
   },
   {
     title: "Data Retention",

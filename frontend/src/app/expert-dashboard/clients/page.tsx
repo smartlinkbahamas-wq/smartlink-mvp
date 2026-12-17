@@ -463,6 +463,10 @@ export default function CustomersPage() {
 
             <div className="space-y-5">
               <section>
+                <nav aria-label="Create for this customer" className="mb-5 flex flex-wrap gap-2">
+                  {[["quotations","New quotation"],["calendar","Book appointment"],["jobs","New job"]].map(([page,title])=>
+                    <button key={page} type="button" className="rounded-lg bg-blue-50 px-3 py-2 text-sm font-semibold text-blue-700" onClick={()=>router.push("/expert-dashboard/" + page + "?customer=" + detail.customer.id)}>{title}</button>)}
+                </nav>
                 <h3 className="mb-2 flex items-center gap-2 text-sm font-semibold uppercase tracking-wide text-gray-500">
                   <FileText className="h-4 w-4" aria-hidden="true" />
                   Quotations ({detail.history.quotations.length})

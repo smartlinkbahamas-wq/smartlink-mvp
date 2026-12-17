@@ -7,7 +7,8 @@ function createRawToken() {
 }
 
 function hashReviewToken(rawToken) {
-  const secret = env.REVIEW_TOKEN_SECRET || "smartlink-default-secret";
+  const secret = env.REVIEW_TOKEN_SECRET || env.APP_ENCRYPTION_SECRET;
+  if (!secret) throw new Error("Review links are not configured.");
   return crypto
     .createHmac("sha256", secret)
     .update(rawToken)

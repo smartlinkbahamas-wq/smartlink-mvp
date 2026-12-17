@@ -116,9 +116,7 @@ function customerLinkUrl(path, token) {
 /**
  * Mints the customer's completion-confirmation link and emails it.
  *
- * No verification code: the four options are not a financial commitment, and a
- * second step measurably reduces the response rate -- which would push more
- * jobs into the telephone queue, the exact cost this is meant to avoid.
+ * The link opens the job. The code authorizes the customer decision.
  */
 async function sendCustomerConfirmationRequest(job, businessName) {
   if (!job.customer_email) return { sent: false, reason: "no_customer_email" };
@@ -132,22 +130,28 @@ async function sendCustomerConfirmationRequest(job, businessName) {
     expertId: job.expert_id,
     recipientEmail: job.customer_email,
     expiresInDays: 60,
-    requireCode: false,
+    requireCode: true,
   });
 
   const url = customerLinkUrl("/confirm-completion", link.token);
+  await revokeLinksForSubject("job",job.id,"survey");
+  const survey = await createSecureLink({purpose:"survey", subjectType:"job",subjectId:job.id,expertId:job.expert_id,recipientEmail:job.customer_email,expiresInDays:60,requireCode:false});
+  const surveyUrl = customerLinkUrl("/confirm-completion?survey=1",survey.token);
 
   const delivery = await sendMail({
     to: job.customer_email,
     subject: `Was your work with ${businessName} completed?`,
-    text: `${businessName} has marked "${job.job_name}" as completed. Please confirm whether the work was done: ${url}`,
+    text: `${businessName} has marked "${job.job_name}" as completed. Your verification code is ${link.code}. Please confirm whether the work was done: ${url}\nOptional survey only: ${surveyUrl}`,
     html: `
       <p><strong>${businessName}</strong> has marked <strong>${job.job_name}</strong> as completed.</p>
+      <p>Your verification code is <strong>${link.code}</strong>. It expires in ${link.codeExpiresMinutes} minutes. You can request another on the confirmation page.</p>
       <p>Please let us know how it went. It takes a moment and helps us keep the platform honest.</p>
       <p><a href="${url}" style="display:inline-block;padding:13px 22px;background:#1B2C52;color:#ffffff;text-decoration:none;border-radius:10px;font-weight:600;">Confirm the work</a></p>
+      <p><a href="${surveyUrl}">Leave satisfaction feedback only</a> (optional, no code required). This does not confirm completion.</p>
       <p style="color:#6B7280;font-size:13px;">If the work was not done, or not done properly, say so here — we will look into it.</p>`,
   });
 
+  if (delivery.sent) await requireSupabase().from("jobs").update({completion_email_sent_at:new Date().toISOString()}).eq("id",job.id);
   return { sent: delivery.sent, url };
 }
 
@@ -157,20 +161,26 @@ async function runJobMonitoring() {
   const settings = await monitoring.getSettings();
   if (!settings.installed) return null;
 
-  const { data: jobs, error } = await supabase
-    .from("jobs")
-    .select(
-      "id, expert_id, reference, job_name, customer_name, customer_email, status, expected_completion_date, actual_completion_date",
-    )
-    .in("status", [...monitoring.OPEN_STATUSES, monitoring.AWAITING_CUSTOMER])
-    .limit(BATCH_LIMIT);
-
-  if (error) {
-    if (error.code === "42P01" || /schema cache/i.test(error.message || "")) return null;
-    throw new Error(`could not read jobs: ${error.message}`);
+  const summary = [];
+  let cursor;
+  for (;;) {
+    let query = supabase.from("jobs")
+      .select("id, expert_id, reference, job_name, customer_name, customer_email, status, expected_completion_date, actual_completion_date, completion_requested_at")
+      .in("status", [...monitoring.OPEN_STATUSES, monitoring.AWAITING_CUSTOMER])
+      .order("id").limit(BATCH_LIMIT);
+    if (cursor) query = query.gt("id", cursor);
+    const { data: jobs, error } = await query;
+    if (error) throw new Error("Could not read jobs: " + error.message);
+    if (!jobs.length) break;
+    const result = await monitorBatch(supabase, settings, jobs);
+    if (result) summary.push(result);
+    if (jobs.length < BATCH_LIMIT) break;
+    cursor = jobs.at(-1).id;
   }
-  if (!jobs || jobs.length === 0) return null;
+  return summary.join(", ") || null;
+}
 
+async function monitorBatch(supabase, settings, jobs) {
   const jobIds = jobs.map((job) => job.id);
   const expertIds = [...new Set(jobs.map((job) => job.expert_id))];
 
@@ -180,6 +190,9 @@ async function runJobMonitoring() {
     supabase.from("experts").select("expert_id, name, business_name, business_email").in("expert_id", expertIds),
   ]);
 
+  for (const response of [eventsResult, confirmationsResult, expertsResult]) {
+    if (response.error) throw response.error;
+  }
   const sentByJob = new Map();
   for (const event of eventsResult.data || []) {
     if (!sentByJob.has(event.job_id)) sentByJob.set(event.job_id, []);
@@ -202,9 +215,7 @@ async function runJobMonitoring() {
       days: monitoring.daysFromExpected(job.expected_completion_date),
       alreadySent: sentByJob.get(job.id) || [],
       settings,
-      awaitingCustomerDays: job.actual_completion_date
-        ? monitoring.daysFromExpected(job.actual_completion_date)
-        : null,
+      awaitingCustomerDays: monitoring.daysAwaitingCustomer(job),
       hasConfirmation: confirmed.has(job.id),
     });
 
@@ -265,7 +276,29 @@ async function runJobMonitoring() {
   return `${sentCount} notice(s): ${summary}`;
 }
 
+async function sendUnverifiable(job) {
+  if (!job.customer_email || job.status !== "unverifiable" || !job.unverifiable_email_pending) return false;
+  const result = await sendMail({to:job.customer_email, subject:"SmartLink could not verify completion of " + job.reference,
+    text:"We could not reach you after two telephone attempts about " + job.job_name + " (" + job.reference + "). We have recorded this job as Unverifiable. This does not count as confirmation or a dispute. Please contact SmartLink support if you would like to provide an update."});
+  if (result.sent) await requireSupabase().from("jobs").update({unverifiable_email_pending:false}).eq("id",job.id);
+  return result.sent;
+}
+
+async function retryCustomerMail() {
+  const db = requireSupabase();
+  const cutoff = new Date(Date.now()-300000).toISOString();
+  const {data,error} = await db.from("jobs").select("*").not("customer_email","is",null)
+    .or("and(status.eq.unverifiable,unverifiable_email_pending.eq.true,updated_at.lt."+cutoff+"),and(status.eq.provider_completed,completion_requested_at.lt."+cutoff+",completion_email_sent_at.is.null)")
+    .limit(BATCH_LIMIT);
+  if (error) throw error;
+  for (const job of data) {
+    if (job.status === "unverifiable") await sendUnverifiable(job);
+    else await sendCustomerConfirmationRequest(job,"your provider");
+  }
+  return data.length + " pending delivery attempts";
+}
 module.exports = {
+  sendUnverifiable, retryCustomerMail,
   decideNotices,
   sendCustomerConfirmationRequest,
   runJobMonitoring,

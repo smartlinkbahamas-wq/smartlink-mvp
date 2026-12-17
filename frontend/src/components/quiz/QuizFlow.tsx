@@ -1675,11 +1675,6 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
   const [verifyBusy, setVerifyBusy] = useState(false);
   const [verifyError, setVerifyError] = useState("");
   const [verifyNotice, setVerifyNotice] = useState("");
-  // Set when the server accepted the request but could not deliver the email.
-  // That is an infrastructure fault, not a suspicious customer, so the form
-  // stops blocking rather than silently discarding a genuine lead.
-  const [verificationUnavailable, setVerificationUnavailable] = useState(false);
-
   const normalisedEmail = (watchedEmail || "").trim().toLowerCase();
   const emailLooksValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalisedEmail);
   const emailIsVerified = Boolean(normalisedEmail) && verifiedEmail === normalisedEmail;
@@ -1695,10 +1690,7 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
     try {
       const response = await startCustomerEmailVerification(normalisedEmail);
       if (response.data?.delivered === false) {
-        setVerificationUnavailable(true);
-        setVerifyNotice(
-          "We could not send the code right now. You can continue without verifying.",
-        );
+        setVerifyError("We could not send a code. Please try again shortly.");
         return;
       }
       setCodeSentTo(normalisedEmail);
@@ -1706,14 +1698,7 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
       setVerifyNotice(`We sent a 6-digit code to ${normalisedEmail}. It expires in 15 minutes.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not send a code.";
-      // A 503 means the feature is not installed on this environment. Blocking
-      // the customer over that would lose the lead for no benefit.
-      if (/not set up yet/i.test(message)) {
-        setVerificationUnavailable(true);
-        setVerifyNotice("Email verification is unavailable. You can continue without verifying.");
-      } else {
-        setVerifyError(message);
-      }
+      setVerifyError(message);
     } finally {
       setVerifyBusy(false);
     }
@@ -2156,7 +2141,7 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
 
     // The disabled button is a convenience, not the control. A customer who
     // re-enables it in DevTools still cannot submit an unverified address.
-    if (!emailIsVerified && !verificationUnavailable) {
+    if (!emailIsVerified) {
       setVerifyError("Please verify your email address before continuing.");
       return;
     }
@@ -2185,12 +2170,15 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
     const typedDescription = aiDescription.trim();
     if (typedDescription) payload.customerDescription = typedDescription;
 
-    saveAssessmentSubmission(payload);
-    
     try {
-      await createLeadInBackend(payload);
-    } catch (syncErr) {
-      console.error("Failed to sync lead in backend during quiz submission:", syncErr);
+      const result = await createLeadInBackend(payload);
+      if (result.data.assessment_id) payload.assessmentId = result.data.assessment_id;
+      saveAssessmentSubmission(payload);
+    } catch (err) {
+      setVerifyError(err instanceof Error ? err.message : "Request failed. Please try again.");
+      setVerifiedEmail("");
+      setCodeSentTo("");
+      return;
     }
 
     setFlowStep("loading");
@@ -2551,7 +2539,7 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
                             <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                             Email verified
                           </p>
-                        ) : verificationUnavailable ? null : codeWasSentToThisAddress ? (
+                        ) : codeWasSentToThisAddress ? (
                           <div className="space-y-2 rounded-2xl border border-[#D9E3F3] bg-[#F7FAFF] p-3">
                             <label htmlFor="verificationCode" className="block text-xs font-medium text-[#111827]">
                               Enter the 6-digit code we emailed you
@@ -2868,10 +2856,10 @@ export function QuizFlow({ initialSituation, initialAudience }: QuizFlowProps) {
                     <Button
                       type="submit"
                       size="lg"
-                      disabled={!emailIsVerified && !verificationUnavailable}
+                      disabled={!emailIsVerified}
                       className="h-12 flex-1 bg-[#356AF6] text-white hover:bg-[#2C59D8] disabled:opacity-50"
                     >
-                      {emailIsVerified || verificationUnavailable ? "View My Results" : "Verify your email to continue"}
+                      {emailIsVerified ? "View My Results" : "Verify your email to continue"}
                     </Button>
                   </div>
                 </form>

@@ -1,6 +1,7 @@
 const { z } = require("zod");
 
 const leadSubmissionSchema = z.object({
+  verificationProof: z.string().length(64),
   fullName: z.string().trim().min(2, "fullName must be at least 2 characters."),
   workEmail: z.string().trim().email("workEmail must be a valid email address."),
   phoneNumber: z.string().trim().optional().or(z.literal("")),

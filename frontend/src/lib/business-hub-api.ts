@@ -139,6 +139,30 @@ export async function getQuoteBasis(id: string, token: string) {
   return res.data;
 }
 
+export type QuoteTemplate = Omit<QuotationInput, "customerName" | "customerEmail" | "customerPhone" | "sourceEstimateId" | "introductionRequestId">;
+export interface QuoteLibrary {
+  templates: {id:string; name:string; template:QuoteTemplate}[];
+  items: {id:string; label:string; description?:string; unit_price:number; unit?:string}[];
+  suggestions: {category:string; label:string; charge_type:string}[];
+  categories:string[];
+  vatEligible:boolean;
+}
+export async function quoteLibrary(token:string) {
+  return (await request<{data:QuoteLibrary}>("/hub/library", token)).data;
+}
+export async function changeLibrary(token:string, kind:"template"|"item", id?:string, body?:object) {
+  const path = "/hub/library" + (body ? "" : "/" + kind) + (id ? "/" + id : "");
+  await request(path,token,{method:body ? id ? "PATCH" : "POST" : "DELETE",body:body && JSON.stringify({kind,...body})});
+  return quoteLibrary(token);
+}
+export async function customerDraft(token: string) {
+  const id = new URLSearchParams(window.location.search).get("customer");
+  if (!id) return null;
+  const {customer} = await getCustomer(id,token);
+  return {customerName:customer.full_name,customerEmail:customer.email || "",customerPhone:customer.phone || "",
+    introductionRequestId:customer.first_introduction_request_id || undefined};
+}
+
 // --- Quotations -------------------------------------------------------------
 
 export async function listQuotations(token: string, status?: string) {
@@ -221,6 +245,16 @@ export async function createInvoiceFromQuotation(
   return res.data;
 }
 
+export async function updateInvoice(id: string, changes: {
+  dueDate?: string; paymentTerms: string; paymentInstructions: string; depositAmount: number;
+  discountPercent: number; taxRatePercent: number; additionalCosts: number;
+}, token: string) {
+  const result = await request<{ data: Invoice }>(`/hub/invoices/${id}`, token, {
+    method: "PATCH", body: JSON.stringify(changes),
+  });
+  return result.data;
+}
+
 export async function sendInvoice(id: string, token: string) {
   return request<{
     message: string;
@@ -271,6 +305,7 @@ export async function listJobs(token: string, status?: string) {
 
 export async function createManualJob(
   payload: {
+    introductionRequestId?: string;
     customerName: string;
     customerEmail?: string;
     customerPhone?: string;
@@ -510,8 +545,11 @@ export async function setWorkingHours(
   return res.data.workingHours || [];
 }
 
-export async function listBookings(token: string, from: string, to: string) {
-  const params = new URLSearchParams({ from, to });
+export async function listBookings(token: string, from?: string, to?: string, status?: Booking["status"]) {
+  const params = new URLSearchParams();
+  if (from) params.set("from", from);
+  if (to) params.set("to", to);
+  if (status) params.set("status", status);
   const res = await request<{ data: { bookings: Booking[] } }>(
     `/calendar/bookings?${params}`,
     token,
@@ -520,6 +558,8 @@ export async function listBookings(token: string, from: string, to: string) {
 }
 
 export interface BookingInput {
+  serviceMenuItemId?: string;
+  introductionRequestId?: string;
   customerName: string;
   customerEmail?: string;
   customerPhone?: string;

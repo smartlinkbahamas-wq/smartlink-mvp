@@ -270,26 +270,26 @@ async function getQuotation(expertId, quotationId) {
   return decorate(data);
 }
 
+function requireVatRegistration(provider, rate) {
+  if (Number(rate) > 0 && (!provider.vat_registered || !provider.vat_number?.trim())) {
+    throw new AppError("Add your VAT registration and number before charging tax.", 400, { code: "vat_not_registered" });
+  }
+}
+
 async function createQuotation(expertId, payload) {
   const supabase = requireSupabase();
   const provider = await loadProvider(expertId);
 
   // Checked against the provider record, not the request: a provider who is
   // not registered cannot put a tax line on a customer document.
-  if (Number(payload.taxRatePercent) > 0 && !provider.vat_registered) {
-    throw new AppError(
-      "Only a VAT-registered business can apply tax. Add your VAT registration in your profile first.",
-      400,
-      { code: "vat_not_registered" },
-    );
-  }
+  requireVatRegistration(provider, payload.taxRatePercent);
 
   const number = await allocateNumber(expertId, "quotation");
 
   const { data, error } = await supabase
     .from("quotations")
     .insert({
-      ...toRow(payload),
+      ...toRow(await require("./hub-origin.service").quoteOrigin(expertId, payload)),
       expert_id: expertId,
       quotation_number: number,
       reference: formatReference("quotation", number),
@@ -331,16 +331,10 @@ async function updateQuotation(expertId, quotationId, payload) {
   requireEditable(existing);
 
   const provider = await loadProvider(expertId);
-  if (Number(payload.taxRatePercent) > 0 && !provider.vat_registered) {
-    throw new AppError(
-      "Only a VAT-registered business can apply tax. Add your VAT registration in your profile first.",
-      400,
-      { code: "vat_not_registered" },
-    );
-  }
+  requireVatRegistration(provider, payload.taxRatePercent);
 
   const data = await saveEditable(existing, {
-    ...toRow(payload), updated_at: new Date().toISOString(),
+    ...toRow(await require("./hub-origin.service").quoteOrigin(expertId, payload, existing)), updated_at: new Date().toISOString(),
   }, "Could not save that quotation.");
 
   // Editing a quotation the customer has already been sent invalidates the
@@ -369,13 +363,7 @@ async function sendQuotation(expertId, quotationId) {
   const provider = await loadProvider(expertId);
   const identity = buildIdentitySnapshot(provider);
 
-  if (Number(quotation.tax_rate_percent) > 0 && !identity.vat_registered) {
-    throw new AppError(
-      "Only a VAT-registered business can apply tax. Remove the tax or add your VAT registration.",
-      400,
-      { code: "vat_not_registered" },
-    );
-  }
+  requireVatRegistration(identity, quotation.tax_rate_percent);
 
   const validUntil = new Date(
     Date.now() + Number(quotation.validity_days) * 24 * 60 * 60 * 1000,
@@ -738,6 +726,7 @@ module.exports = {
   effectiveStatus,
   decorate,
   buildTotals,
+  requireVatRegistration,
   formatReference,
   allocateNumber,
   loadProvider,

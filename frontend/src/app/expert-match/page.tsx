@@ -1,15 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { AppointmentRequest, VerifyAgain } from "./AppointmentRequest";
+import { getPublicServiceMenu, customerProof } from "@/lib/backend-api";
+import type { ServiceMenuItem } from "@/types";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowRight,
   Briefcase,
   Clock3,
   Handshake,
-  Lock,
   MapPin,
   Plus,
   Search,
@@ -25,7 +25,6 @@ import { mockQuizEnginePayload } from "@/data";
 import { loadAssessmentSubmission, updateAssessmentSubmission } from "@/lib/assessment-storage";
 import {
   createIntroductionRequestsInBackend,
-  createLeadInBackend,
   recommendMatchesFromBackend,
 } from "@/lib/backend-api";
 import {
@@ -48,6 +47,7 @@ interface ServicePackage {
   id: string;
   name: string;
   description: string;
+  menu?: ServiceMenuItem;
   priceUsd: number;
   deliveryWindow: string;
   categories: QuizCategory[];
@@ -59,6 +59,7 @@ interface SelectedServiceItem {
   expertName: string;
   serviceId: string;
   serviceName: string;
+  menu?: ServiceMenuItem;
   priceUsd: number;
   deliveryWindow: string;
 }
@@ -98,10 +99,18 @@ const SERVICE_PACKAGES: ServicePackage[] = [
   },
 ];
 
-function getServicesForExpert(expert: Expert, highestRiskCategory: QuizCategory): ServicePackage[] {
-  const customPackages = (expert as any).customPackages || (expert as any).approvedPackages || (expert as any).packages;
+function priceLabel(item: {menu?:ServiceMenuItem;priceUsd:number}) {
+  if (item.menu?.pricing_mode === "request_quote") return "Request quote";
+  return (item.menu?.pricing_mode === "starting_from" ? "From " : "") + "$" + item.priceUsd.toLocaleString();
+}
+function getServicesForExpert(expert: Expert, highestRiskCategory: QuizCategory, menus:Record<string,ServiceMenuItem[]>): ServicePackage[] {
+  if (menus[expert.id]?.length) return menus[expert.id].map(menu=>({menu,id:menu.id,name:menu.name,description:menu.description || "",
+    priceUsd:Number(menu.price ?? 0),deliveryWindow:menu.duration_minutes ? menu.duration_minutes + " minutes" : menu.bookable ? "60 minute appointment" : "Arrange with provider",categories:[highestRiskCategory]}));
+  type Package = Partial<ServicePackage> & {title?:string;price?:number;deliveryTime?:string};
+  const profile = expert as Expert & {customPackages?:Package[];approvedPackages?:Package[];packages?:Package[]};
+  const customPackages = profile.customPackages || profile.approvedPackages || profile.packages;
   if (Array.isArray(customPackages) && customPackages.length > 0) {
-    return customPackages.map((pkg: any, idx: number) => ({
+    return customPackages.map((pkg: Package, idx: number) => ({
       id: pkg.id || `custom-pkg-${idx}`,
       name: pkg.name || pkg.title || "Specialized Service",
       description: pkg.description || "Tailored consulting service for your requirements.",
@@ -211,13 +220,14 @@ function buildAdminAnalyticsSnapshot(
 }
 
 export default function ExpertMatchPage() {
-  const router = useRouter();
+
   const [submission, setSubmission] = useState<AssessmentSubmission | null>(null);
   const [isLoaded, setIsLoaded] = useState(false);
   const [selectedServices, setSelectedServices] = useState<Record<string, SelectedServiceItem>>({});
   const [requestSent, setRequestSent] = useState(false);
   const [requestTimestamp, setRequestTimestamp] = useState<string | null>(null);
-  const [showAuthRequiredModal, setShowAuthRequiredModal] = useState(false);
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const [requestError, setRequestError] = useState("");
   const [hasLoggedView, setHasLoggedView] = useState(false);
   const [backendRanked, setBackendRanked] = useState<{
     ranked: ReturnType<typeof rankExpertsForSubmission>;
@@ -278,11 +288,6 @@ export default function ExpertMatchPage() {
     if (!submission || !highestRisk) return;
     let cancelled = false;
     const syncAndRank = async () => {
-      try {
-        await createLeadInBackend(submission);
-      } catch {
-        // Non-blocking.
-      }
       try {
         const recommendations = await recommendMatchesFromBackend(submission);
         if (cancelled) return;
@@ -347,10 +352,17 @@ export default function ExpertMatchPage() {
     };
   }, [highestRisk, rankingFingerprint, submission]);
 
+  const [menus,setMenus] = useState<Record<string,ServiceMenuItem[]>>({});
+  useEffect(()=>{
+    let active=true;
+    Promise.all(rankedExperts.map(async ({expert})=>[expert.id,await getPublicServiceMenu(expert.id).catch(()=>[])] as const))
+      .then(entries=>{if(active)setMenus(Object.fromEntries(entries));});
+    return ()=>{active=false;};
+  },[rankedExperts]);
   const filteredExperts = useMemo(() => {
     return rankedExperts.filter((match) => {
       const expert = match.expert;
-      const services = getServicesForExpert(expert, highestRisk?.category ?? expert.specialties[0]);
+      const services = getServicesForExpert(expert, highestRisk?.category ?? expert.specialties[0], menus);
       const matchesSearch =
         searchTerm.trim().length === 0 ||
         expert.fullName.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -364,7 +376,7 @@ export default function ExpertMatchPage() {
 
       return matchesSearch && matchesService && matchesLocation;
     });
-  }, [highestRisk, locationFilter, rankedExperts, searchTerm, serviceFilter]);
+  }, [highestRisk, locationFilter, rankedExperts, searchTerm, serviceFilter,menus]);
 
   const selectedServiceItems = useMemo(() => Object.values(selectedServices), [selectedServices]);
   const totalEstimatedCost = useMemo(
@@ -395,8 +407,8 @@ export default function ExpertMatchPage() {
   }, [submission?.introductionRequests]);
 
   const serviceOptions = useMemo(
-    () => Array.from(new Set(SERVICE_PACKAGES.map((service) => service.name))),
-    [],
+    () => Array.from(new Set(rankedExperts.flatMap(({expert})=>getServicesForExpert(expert, highestRisk?.category ?? expert.specialties[0], menus).map(service=>service.name)))),
+    [rankedExperts, highestRisk, menus],
   );
 
   const locationOptions = useMemo(
@@ -567,6 +579,7 @@ export default function ExpertMatchPage() {
           expertName: expert.fullName,
           serviceId: service.id,
           serviceName: service.name,
+          menu: service.menu,
           priceUsd: service.priceUsd,
           deliveryWindow: service.deliveryWindow,
         },
@@ -596,6 +609,10 @@ export default function ExpertMatchPage() {
       return;
     }
 
+    if (!customerProof(submission.lead.workEmail)) {
+      setNeedsVerification(true);
+      return;
+    }
     const now = new Date().toISOString();
     const introCategory = highestRisk?.category ?? submission.highestRiskCategory;
     const groupedByExpert = selectedServiceItems.reduce<Record<string, SelectedServiceItem[]>>(
@@ -659,32 +676,12 @@ export default function ExpertMatchPage() {
           })),
         });
       } catch (err) {
-        console.error("Backend introduction creation failed:", err);
+        if (err instanceof Error && /verify your email/i.test(err.message)) setNeedsVerification(true);
+        else setRequestError(err instanceof Error ? err.message : "Please retry your introduction.");
+        return;
       }
     }
-
-    const isLoggedIn = typeof window !== "undefined" && Boolean(localStorage.getItem("smartlink_access_token"));
-    if (!isLoggedIn) {
-      localStorage.setItem("smartlink_pending_intro_request", JSON.stringify({
-        submission,
-        requests: nextRequests.map((request) => ({
-          expertId: request.expertId,
-          expertName: request.expertName,
-          serviceIds: request.serviceIds,
-          serviceNames: request.serviceNames,
-          category: request.category,
-          urgencyLevel: request.urgencyLevel,
-          budgetPreference: request.budgetPreference,
-          billable: request.billable,
-          leadTier: request.leadTier,
-          expertTier: request.expertTier,
-        })),
-      }));
-
-      setShowAuthRequiredModal(true);
-      return;
-    }
-
+    setRequestError("");
     const updated = updateAssessmentSubmission((current) => {
       const introductionRequests = [...(current.introductionRequests ?? []), ...nextRequests];
       const performanceMap = new Map<string, ExpertPerformanceRecord>(
@@ -742,27 +739,6 @@ export default function ExpertMatchPage() {
       setSelectedServices({});
       setRequestSent(true);
       setRequestTimestamp(now);
-      try {
-        await createIntroductionRequestsInBackend({
-          submission: updated,
-          requests: nextRequests.map((request) => ({
-            expertId: request.expertId,
-            expertName: request.expertName,
-            serviceIds: request.serviceIds,
-            serviceNames: request.serviceNames,
-            category: request.category,
-            urgencyLevel: request.urgencyLevel,
-            budgetPreference: request.budgetPreference,
-            billable: request.billable,
-            leadTier: request.leadTier,
-            expertTier: request.expertTier,
-          })),
-        });
-      } catch (err) {
-        // Kept non-blocking by design, but never silent: a swallowed failure
-        // here means the expert is never told, while the client sees "sent".
-        console.error("Backend introduction creation failed:", err);
-      }
     }
   };
 
@@ -864,7 +840,7 @@ export default function ExpertMatchPage() {
             <div className="grid gap-5 md:grid-cols-2">
               {filteredExperts.map((match) => {
                 const expert = match.expert;
-                const services = getServicesForExpert(expert, highestRisk.category);
+                const services = getServicesForExpert(expert, highestRisk.category,menus);
                 const isTopRated = expert.rating >= 4.8;
                 const isBestMatch = match.matchTier === "Best Match";
                 const initials = expert.fullName
@@ -1033,7 +1009,7 @@ export default function ExpertMatchPage() {
                         </li>
                         <li className="flex gap-2">
                           <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-[#16A34A]" />
-                          Primary specialization: {match.primarySpecialization}. Estimated rate ${expert.hourlyRateUsd}/hour.
+                          Primary specialization: {match.primarySpecialization}. {!menus[expert.id]?.length && <>Estimated rate ${expert.hourlyRateUsd}/hour.</>}
                         </li>
                       </ul>
                     </div>
@@ -1041,7 +1017,7 @@ export default function ExpertMatchPage() {
                     <div className="mt-4 rounded-[22px] border border-[#D9E3F3] bg-white p-4">
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <p className="text-xs font-semibold uppercase tracking-[0.12em] text-[#7B89A2]">
-                          Select packages for introduction
+                          Services and pricing
                         </p>
                         <p className="text-xs font-medium text-[#5D6B85]">
                           Direct contact stays hidden until SmartLink routes the lead.
@@ -1074,7 +1050,7 @@ export default function ExpertMatchPage() {
                                         {service.deliveryWindow}
                                       </span>
                                       <span className="rounded-full bg-[#F7FAFF] px-2.5 py-1 text-[11px] font-medium text-[#5D6B85]">
-                                        ${service.priceUsd.toLocaleString()}
+                                        {priceLabel(service)}
                                       </span>
                                     </div>
                                   </div>
@@ -1092,6 +1068,8 @@ export default function ExpertMatchPage() {
                                     {isSelected ? "Added" : "Add to Request"}
                                   </button>
                                 </div>
+                                {service.menu?.additional_charges.map(extra=><p key={extra.label} className="mt-1 text-xs text-slate-600">Optional {extra.label} +${extra.amount}</p>)}
+                                {service.menu?.bookable && submission && <AppointmentRequest expertId={expert.id} serviceId={service.id} submission={submission}/>}
                               </div>
                             );
                           })}
@@ -1159,7 +1137,7 @@ export default function ExpertMatchPage() {
                         <p className="text-xs text-[#7B89A2]">{item.deliveryWindow}</p>
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-semibold text-[#111827]">
-                            ${item.priceUsd.toLocaleString()}
+                            {priceLabel(item)}
                           </p>
                           <button
                             type="button"
@@ -1184,7 +1162,7 @@ export default function ExpertMatchPage() {
                 <div className="mt-2 flex items-center justify-between text-sm">
                   <span className="text-[#5D6B85]">Estimated total</span>
                   <span className="font-semibold text-[#111827]">
-                    ${totalEstimatedCost.toLocaleString()}
+                    {selectedServiceItems.some(i=>i.menu?.pricing_mode === "request_quote") ? "Quote needed" : (selectedServiceItems.some(i=>i.menu?.pricing_mode === "starting_from") ? "From " : "") + "$" + totalEstimatedCost.toLocaleString()}
                   </span>
                 </div>
                 <div className="mt-2 flex items-center justify-between text-sm">
@@ -1219,11 +1197,12 @@ export default function ExpertMatchPage() {
                 </ul>
               </div>
 
+              {needsVerification && submission && <VerifyAgain email={submission.lead.workEmail} onVerified={() => {setNeedsVerification(false);setRequestError("");}}/>}
               <Button
                 type="button"
                 size="lg"
                 onClick={submitIntroductionRequest}
-                disabled={selectedServiceItems.length === 0}
+                disabled={needsVerification || selectedServiceItems.length === 0}
                 className="mt-5 h-11 w-full rounded-xl bg-[#356AF6] text-white hover:bg-[#2C59D8] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Handshake className="h-4 w-4" />
@@ -1240,61 +1219,7 @@ export default function ExpertMatchPage() {
         </div>
       </div>
 
-      <AnimatePresence>
-        {showAuthRequiredModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setShowAuthRequiredModal(false)}
-              className="absolute inset-0 bg-[#0F172A]/40 backdrop-blur-sm"
-            />
-
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 16 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 16 }}
-              transition={{ type: "spring", duration: 0.4 }}
-              className="relative w-full max-w-md overflow-hidden rounded-[32px] border border-[#D9E3F3] bg-white p-6 shadow-[0_32px_64px_rgba(15,23,42,0.12)]"
-            >
-              <div className="flex flex-col items-center text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#EEF3FF] text-[#356AF6]">
-                  <Lock className="h-6 w-6" />
-                </div>
-
-                <h3 className="mt-4 text-xl font-bold tracking-tight text-[#111827]">
-                  Account Required
-                </h3>
-
-                <p className="mt-3 text-sm leading-6 text-[#5D6B85]">
-                  You need to sign in or create an account to request introductions. We have securely saved your requests and will submit them automatically once you verify/sign in!
-                </p>
-
-                <div className="mt-6 flex w-full flex-col gap-2.5">
-                  <Button
-                    onClick={() => {
-                      setShowAuthRequiredModal(false);
-                      router.push("/login?redirect=dashboard");
-                    }}
-                    className="h-11 w-full rounded-xl bg-[#356AF6] font-semibold text-white hover:bg-[#2C59D8]"
-                  >
-                    Sign In / Register
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setShowAuthRequiredModal(false)}
-                    className="h-11 w-full rounded-xl border-[#D9E3F3] text-sm font-semibold text-[#111827] hover:bg-[#F7FAFF]"
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {requestError && <p role="alert" className="fixed bottom-4 left-4 z-50 max-w-sm rounded-lg bg-white p-4 text-red-700 shadow-lg">{requestError} <Link className="underline" href="/quiz">Return to the questionnaire</Link></p>}
     </main>
   );
 }

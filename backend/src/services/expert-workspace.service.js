@@ -1,4 +1,5 @@
 const { requireSupabase } = require("../utils/supabase-guard");
+const { AppError } = require("../utils/app-error");
 const { requireLinkedExpertId } = require("../utils/expert-identity");
 
 async function getDashboardOverview(userId) {
@@ -47,8 +48,10 @@ async function getDashboardOverview(userId) {
     ? Math.round((allCompleted.length / reqs.length) * 100) + "%" 
     : "100%";
     
-  const conversionRate = reqs.length > 0
-    ? Math.round((activeClients.length / reqs.length) * 100) + "%"
+  const trust = require("./lead-trust.service");
+  const eligible = trust.eligibleOpportunities(reqs, await trust.listReportedOpportunityIds(expertId));
+  const conversionRate = eligible.length > 0
+    ? Math.round((activeClients.length / eligible.length) * 100) + "%"
     : "0%";
 
   // Try fetching impressions for Analytics
@@ -123,18 +126,26 @@ async function getDashboardOverview(userId) {
   }));
 
   // Build opportunities from pending requests
+  const leadIds = [...new Set(pendingRequests.map(row=>row.lead_id).filter(Boolean))];
+  const leads = leadIds.length ? await supabase.from("lead_submissions").select("id,location,metadata").in("id",leadIds) : {data:[]};
+  const leadById = new Map((leads.data || []).map(row=>[row.id,row]));
+  const {data: appointments, error: bookingError} = await supabase.from("bookings")
+    .select("introduction_request_id,scheduled_on,starts_at,service_name")
+    .eq("expert_id", expertId).eq("source", "smartlink").eq("status", "pending");
+  if (bookingError && bookingError.code !== "42P01" && bookingError.code !== "42703") throw bookingError;
+  const requestedTimes = new Map((appointments || []).map(row => [row.introduction_request_id, row]));
   const opportunities = pendingRequests.map(r => ({
+    appointment: requestedTimes.get(r.id),
     id: r.id,
     clientName: r.lead_name || "Confidential Client",
     // Surfaced so an item the provider has already asked about is not shown
     // as if it were a brand new lead.
     status: r.status,
-    matchScore: 90, // Placeholder as match score isn't stored in intro request directly
     category: r.category || "General",
     urgency: r.urgency_level || "Medium",
-    location: "Remote",
+    location: leadById.get(r.lead_id)?.location || "Not specified",
     budgetRange: r.budget_preference || "Flexible",
-    description: `A new opportunity in ${r.category || 'your area of expertise'}.`,
+    description: leadById.get(r.lead_id)?.metadata?.customerDescription || r.service_names?.join(", ") || `A new opportunity in ${r.category || 'your area of expertise'}.`,
     postedAt: r.created_at
   }));
 
@@ -310,16 +321,27 @@ async function updateOpportunityStatus(userId, opportunityId, status) {
     .eq("expert_id", expertId)
     .maybeSingle();
 
+  if (!before || !["submitted", "pending", "more_info"].includes(before.status)) {
+    throw new AppError("This opportunity has already been handled. Refresh your dashboard.", 409);
+  }
   const { data, error } = await supabase
     .from("introduction_requests")
     .update({ status })
+    .eq("status", before.status)
     .eq("id", opportunityId)
     .eq("expert_id", expertId)
     .select()
-    .single();
+    .maybeSingle();
 
   if (error) throw error;
+  if (!data) throw new AppError("This opportunity has changed. Refresh your dashboard.", 409);
 
+  if (status === "declined") {
+    const calendar = require("./calendar.service");
+    const pending = await supabase.from("bookings").select("id").eq("expert_id",expertId).eq("introduction_request_id",opportunityId).eq("status","pending");
+    if (pending.error) throw pending.error;
+    for (const booking of pending.data || []) await calendar.updateBookingStatus(expertId,booking.id,"cancelled");
+  }
   // Append-only history, so stage-to-stage timing becomes computable. This
   // never throws and never blocks the provider's action.
   const { recordStageEvent, SUBJECT_TYPES, ACTOR_TYPES } = require("./pipeline.service");
@@ -334,12 +356,7 @@ async function updateOpportunityStatus(userId, opportunityId, status) {
     actorUserId: userId,
   });
 
-  // Accepting an introduction creates the customer record, as specified.
-  //
-  // Deliberately after the status update and deliberately unable to throw: a
-  // provider accepting work must not fail because a bookkeeping row could not
-  // be written. A missing customer record is recoverable by hand; a failed
-  // acceptance loses the job.
+  // The acceptance trigger has already ensured the record in the same transaction.
   if (status === "accepted") {
     const { findOrCreateFromLead } = require("./customer.service");
     const leadId = before?.lead_id || data?.lead_id || null;

@@ -25,7 +25,9 @@ async function postJson<T>(path: string, payload: unknown): Promise<T> {
 
   if (!response.ok) {
     const text = await response.text();
-    throw new Error(text || `Backend API failed: ${response.status}`);
+    let message = text;
+    try { message = JSON.parse(text).message || text; } catch { /* Non-JSON response */ }
+    throw new Error(message || "Request failed. Try again.");
   }
 
   return response.json() as Promise<T>;
@@ -53,7 +55,7 @@ async function postJsonWithAuth<T>(path: string, payload: unknown, token: string
     try {
       const parsed = JSON.parse(text);
       if (parsed.message) errorMsg = parsed.message;
-    } catch (_) {}
+    } catch { /* Use the response text for non-JSON errors. */ }
     throw new Error(errorMsg || `Backend API failed: ${response.status}`);
   }
 
@@ -82,7 +84,7 @@ async function requestWithAuth<T>(path: string, token: string, init?: RequestIni
     try {
       const parsed = JSON.parse(text);
       if (parsed.message) errorMsg = parsed.message;
-    } catch (_) {}
+    } catch { /* Use the response text for non-JSON errors. */ }
     throw new Error(errorMsg || `Backend API failed: ${response.status}`);
   }
 
@@ -117,7 +119,8 @@ export async function createLeadInBackend(submission: AssessmentSubmission) {
       : preferredSupportType === "Advice"
         ? "advice"
         : "guided";
-  return postJson<{ success: boolean; data: { id: string } }>("/leads", {
+  return postJson<{ success: boolean; data: { id: string; assessment_id?: string } }>("/leads", {
+    verificationProof: customerProof(submission.lead.workEmail),
     fullName: submission.lead.fullName,
     workEmail: submission.lead.workEmail,
     phoneNumber: submission.lead.phoneNumber,
@@ -230,6 +233,7 @@ export async function createIntroductionRequestsInBackend(params: {
     success: boolean;
     data: { reviewTokens: Array<{ expertId: string; reviewToken: string; expiresAt: string }> };
   }>("/introduction-requests", {
+    verificationProof: customerProof(leadEmail),
     assessmentId,
     leadName,
     leadEmail,
@@ -297,8 +301,24 @@ export async function getMyExpertApplicationStatus(token: string) {
   return response.data;
 }
 
+export interface DashboardOpportunity {
+  id: string; clientName: string; category: string; status: string; postedAt: string;
+  description: string; urgency: string; location: string; budgetRange: string;
+  appointment?: { service_name: string; scheduled_on: string; starts_at: string };
+}
+interface ExpertDashboard {
+  opportunities: DashboardOpportunity[];
+  profile: Record<string, unknown> & {
+    name: string; role: string; organization: string; location: string; hourly_rate_usd: string;
+    availability_status?: string; remote_available?: boolean;
+    metadata?: { introduction_bio?: { text?: string; status?: string }; custom_packages?: unknown[] };
+  };
+  reviews: Record<string, unknown>[];
+  metrics: Record<string, number | string>;
+  analytics: { impressionsByDate: { date: string; views: number }[] };
+}
 export async function getExpertDashboardData(token: string) {
-  const response = await requestWithAuth<{ success: boolean; data: any }>(
+  const response = await requestWithAuth<{ success: boolean; data: ExpertDashboard }>(
     "/experts/dashboard",
     token,
   );
@@ -306,7 +326,7 @@ export async function getExpertDashboardData(token: string) {
 }
 
 export async function getClientDashboardData(token: string) {
-  const response = await requestWithAuth<{ success: boolean; data: any }>(
+  const response = await requestWithAuth<{ success: boolean; data: Record<string, unknown> }>(
     "/client/dashboard",
     token,
   );
@@ -325,7 +345,7 @@ export async function submitClientReviewToBackend(
   },
   token: string,
 ) {
-  return postJsonWithAuth<{ success: boolean; data: any }>(
+  return postJsonWithAuth<{ success: boolean; data: Record<string, unknown> }>(
     "/client/reviews",
     payload,
     token,
@@ -334,8 +354,8 @@ export async function submitClientReviewToBackend(
 
 // PATCH, not POST: the backend registers only expertsRouter.patch("/me"),
 // so the previous POST never reached it and profile saves silently failed.
-export async function updateExpertProfile(payload: Record<string, any>, token: string) {
-  return requestWithAuth<{ success: boolean; data: any }>("/experts/me", token, {
+export async function updateExpertProfile(payload: Record<string, unknown>, token: string) {
+  return requestWithAuth<{ success: boolean; data: Record<string, unknown> }>("/experts/me", token, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
@@ -452,11 +472,23 @@ export async function startCustomerEmailVerification(email: string) {
   }>("/trust/verify-email/start", { email });
 }
 
+export function customerProof(email: string) {
+  const key = "sl-proof-" + email.trim().toLowerCase();
+  const until = sessionStorage.getItem(key + "-until");
+  if (until && Date.now() >= Number(until)) {
+    sessionStorage.removeItem(key);
+    sessionStorage.removeItem(key + "-until");
+    return "";
+  }
+  return sessionStorage.getItem(key) || "";
+}
+
 export async function confirmCustomerEmailVerification(email: string, code: string) {
-  return postJson<{ success: boolean; message: string; data: unknown }>(
-    "/trust/verify-email/confirm",
-    { email, code },
-  );
+  const result = await postJson<{ data: { verificationProof: string } }>("/trust/verify-email/confirm", { email, code });
+  const key = "sl-proof-" + email.trim().toLowerCase();
+  sessionStorage.setItem(key, result.data.verificationProof);
+  sessionStorage.setItem(key + "-until", String(Date.now() + 2 * 60 * 60 * 1000));
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -515,6 +547,17 @@ export async function getPublicServiceMenu(expertId: string) {
   if (!response.ok) throw new Error("Could not load that service menu.");
   const parsed = (await response.json()) as { success: boolean; data: { items: ServiceMenuItem[] } };
   return parsed.data.items || [];
+}
+
+export async function appointmentTimes(expertId:string,serviceId:string,date:string) {
+  const params = new URLSearchParams({expertId,serviceId,date});
+  const response = await fetch(getApiBaseUrl()+"/calendar/times?"+params.toString(),{cache:"no-store"});
+  if (!response.ok) throw new Error("Could not load times. Try again shortly.");
+  return (await response.json()).data.slots as {startsAt:string;endsAt:string}[];
+}
+export function requestAppointment(expertId:string,serviceId:string,date:string,startsAt:string,submission:AssessmentSubmission) {
+  const email=submission.lead.workEmail;
+  return postJson("/calendar/requests",{expertId,serviceId,date,startsAt,email,assessmentId:submission.assessmentId,verificationProof:customerProof(email)});
 }
 
 // --- "Describe What You Need" (AI intake) -----------------------------------
